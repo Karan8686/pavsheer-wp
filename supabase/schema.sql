@@ -36,16 +36,15 @@ ON sale_whatsapp_log (order_id);
 CREATE INDEX IF NOT EXISTS idx_sale_whatsapp_log_sent_at
 ON sale_whatsapp_log (sent_at);
 
--- RLS Policies
-ALTER TABLE whatsapp_auth_state ENABLE ROW LEVEL SECURITY;
-ALTER TABLE sale_whatsapp_log ENABLE ROW LEVEL SECURITY;
+-- Disable RLS on whatsapp_auth_state (internal bot backend session state)
+ALTER TABLE whatsapp_auth_state DISABLE ROW LEVEL SECURITY;
 
-DO $$
-BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE tablename = 'whatsapp_auth_state' AND policyname = 'Allow all for whatsapp_auth_state') THEN
-        CREATE POLICY "Allow all for whatsapp_auth_state" ON whatsapp_auth_state FOR ALL USING (true) WITH CHECK (true);
-    END IF;
-    IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE tablename = 'sale_whatsapp_log' AND policyname = 'Allow all for sale_whatsapp_log') THEN
-        CREATE POLICY "Allow all for sale_whatsapp_log" ON sale_whatsapp_log FOR ALL USING (true) WITH CHECK (true);
-    END IF;
-END $$;
+-- Or if RLS is desired, allow anon, authenticated, and service_role:
+-- ALTER TABLE whatsapp_auth_state ENABLE ROW LEVEL SECURITY;
+-- DROP POLICY IF EXISTS "Allow all for whatsapp_auth_state" ON whatsapp_auth_state;
+-- CREATE POLICY "Allow all for whatsapp_auth_state" ON whatsapp_auth_state FOR ALL TO public, anon, authenticated, service_role USING (true) WITH CHECK (true);
+
+ALTER TABLE sale_whatsapp_log ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS "Allow all for sale_whatsapp_log" ON sale_whatsapp_log;
+CREATE POLICY "Allow all for sale_whatsapp_log" ON sale_whatsapp_log FOR ALL TO public, anon, authenticated, service_role USING (true) WITH CHECK (true);
+
