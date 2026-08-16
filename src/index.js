@@ -4,7 +4,7 @@ const cors = require('cors');
 const logger = require('./config/logger');
 const salesRouter = require('./routes/sales');
 const errorHandler = require('./middleware/errorHandler');
-const { connectToWhatsApp, getConnectionStatus } = require('./whatsapp/connection');
+const { connectToWhatsApp, getConnectionStatus, resetSession } = require('./whatsapp/connection');
 const { initOrderRealtimeListener } = require('./listeners/orderRealtimeListener');
 
 const app = express();
@@ -24,6 +24,20 @@ app.get('/health', (req, res) => {
     uptime: process.uptime(),
     timestamp: new Date().toISOString(),
   });
+});
+
+// Endpoint to force reset session & purge corrupt auth keys
+app.all('/api/whatsapp/reset', async (req, res) => {
+  try {
+    const result = await resetSession();
+    if (req.headers.accept && req.headers.accept.includes('text/html')) {
+      return res.redirect('/qr');
+    }
+    res.json(result);
+  } catch (err) {
+    logger.error({ err }, 'Error resetting session');
+    res.status(500).json({ success: false, error: err.message });
+  }
 });
 
 // Serve live QR code page for remote client scanning
@@ -73,6 +87,24 @@ app.get('/qr', (req, res) => {
             }
             h2 { margin: 0 0 10px 0; color: #111b21; }
             p { color: #54656f; font-size: 15px; margin: 6px 0; line-height: 1.5; }
+            .btn-reset {
+              display: inline-block;
+              margin-top: 20px;
+              padding: 10px 20px;
+              background-color: #f0f2f5;
+              color: #ea3943;
+              border: 1px solid #e1e5e8;
+              border-radius: 8px;
+              font-size: 13px;
+              font-weight: 600;
+              text-decoration: none;
+              cursor: pointer;
+              transition: all 0.2s ease;
+            }
+            .btn-reset:hover {
+              background-color: #fee2e2;
+              border-color: #fca5a5;
+            }
           </style>
         </head>
         <body>
@@ -80,6 +112,9 @@ app.get('/qr', (req, res) => {
             <span class="status-badge">✅ Connected</span>
             <h2>WhatsApp is Connected</h2>
             <p>Pavsheer Foods WhatsApp bot is active and ready to deliver receipts.</p>
+            <form action="/api/whatsapp/reset" method="POST" onsubmit="return confirm('Are you sure you want to disconnect and reset the WhatsApp session?');">
+              <button type="submit" class="btn-reset">Disconnect & Re-link</button>
+            </form>
           </div>
         </body>
       </html>
@@ -92,7 +127,7 @@ app.get('/qr', (req, res) => {
       <html lang="en">
         <head>
           <meta charset="UTF-8">
-          <meta http-equiv="refresh" content="5">
+          <meta http-equiv="refresh" content="4">
           <meta name="viewport" content="width=device-width, initial-scale=1.0">
           <title>Scan WhatsApp QR - Initializing</title>
           <style>
@@ -130,14 +165,30 @@ app.get('/qr', (req, res) => {
             @keyframes spin { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }
             h2 { margin: 0 0 10px 0; color: #111b21; }
             p { color: #54656f; font-size: 15px; margin: 6px 0; line-height: 1.5; }
+            .btn-reset {
+              display: inline-block;
+              margin-top: 18px;
+              padding: 8px 16px;
+              background-color: #f0f2f5;
+              color: #ea3943;
+              border: 1px solid #e1e5e8;
+              border-radius: 8px;
+              font-size: 13px;
+              font-weight: 600;
+              text-decoration: none;
+              cursor: pointer;
+            }
           </style>
         </head>
         <body>
           <div class="card">
             <div class="spinner"></div>
             <h2>WhatsApp is Initializing</h2>
-            <p>Waiting for QR code generation or reconnecting...</p>
-            <p style="font-size: 13px; color: #8696a0; margin-top: 14px;">Auto-refreshing every 5 seconds.</p>
+            <p>Generating a fresh pairing QR code...</p>
+            <p style="font-size: 13px; color: #8696a0; margin-top: 14px;">Auto-refreshing every 4 seconds.</p>
+            <form action="/api/whatsapp/reset" method="POST">
+              <button type="submit" class="btn-reset">🔄 Force Reset Session</button>
+            </form>
           </div>
         </body>
       </html>
@@ -208,6 +259,23 @@ app.get('/qr', (req, res) => {
             font-size: 12px;
             margin-top: 14px;
           }
+          .btn-reset {
+            display: inline-block;
+            margin-top: 14px;
+            padding: 8px 16px;
+            background-color: #ffffff;
+            color: #d93025;
+            border: 1px solid #fad2cf;
+            border-radius: 8px;
+            font-size: 12px;
+            font-weight: 600;
+            text-decoration: none;
+            cursor: pointer;
+            transition: all 0.2s ease;
+          }
+          .btn-reset:hover {
+            background-color: #fce8e6;
+          }
         </style>
       </head>
       <body>
@@ -226,6 +294,9 @@ app.get('/qr', (req, res) => {
             </ol>
           </div>
           <p class="refresh-hint">🔄 This page automatically refreshes every 5 seconds.</p>
+          <form action="/api/whatsapp/reset" method="POST">
+            <button type="submit" class="btn-reset">🔄 Reset & Generate Fresh QR</button>
+          </form>
           <script>
             QRCode.toCanvas(document.getElementById('canvas'), "${qr}", {
               width: 280,
@@ -272,3 +343,4 @@ async function startServer() {
 }
 
 startServer();
+

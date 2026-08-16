@@ -1,4 +1,4 @@
-const { default: makeWASocket, DisconnectReason, fetchLatestBaileysVersion } = require('@whiskeysockets/baileys');
+const { default: makeWASocket, DisconnectReason, fetchLatestBaileysVersion, Browsers } = require('@whiskeysockets/baileys');
 const qrcode = require('qrcode-terminal');
 const { useSupabaseAuthState } = require('./supabaseAuthState');
 const logger = require('../config/logger');
@@ -7,6 +7,7 @@ let sock = null;
 let currentQr = null;
 let connectionStatus = 'disconnected'; // 'connecting' | 'connected' | 'disconnected' | 'awaiting_qr'
 let clearAuthState = null;
+let reconnectTimeout = null;
 
 /**
  * Format raw phone number into standard WhatsApp JID format
@@ -37,6 +38,11 @@ function formatToWhatsAppJid(phone) {
  */
 async function connectToWhatsApp() {
   try {
+    if (reconnectTimeout) {
+      clearTimeout(reconnectTimeout);
+      reconnectTimeout = null;
+    }
+
     connectionStatus = 'connecting';
     logger.info('Initializing Pavsheer Foods WhatsApp connection via Supabase Auth State...');
 
@@ -44,7 +50,7 @@ async function connectToWhatsApp() {
     clearAuthState = clearState;
 
     const { version, isLatest } = await fetchLatestBaileysVersion().catch(() => ({
-      version: [2, 3000, 1015901307],
+      version: [2, 3000, 1043857760],
       isLatest: false,
     }));
     logger.info({ version, isLatest }, 'Using Baileys version');
@@ -54,10 +60,16 @@ async function connectToWhatsApp() {
       auth: state,
       printQRInTerminal: false,
       logger: logger.child({ module: 'baileys' }),
-      browser: ['Pavsheer Foods Sales Bot', 'Chrome', '1.0.0'],
+      // Standard browser identity string recognized by WhatsApp Multi-Device
+      browser: Browsers.ubuntu('Chrome'),
+      syncFullHistory: false,
+      markOnlineOnConnect: false,
+      generateHighQualityLinkPreview: false,
       connectTimeoutMs: 60000,
       defaultQueryTimeoutMs: 60000,
       keepAliveIntervalMs: 25000,
+      qrTimeout: 60000,
+      getMessage: async () => undefined,
     });
 
     // Save auth credentials whenever updated
@@ -99,11 +111,11 @@ async function connectToWhatsApp() {
             await clearAuthState();
           }
           currentQr = null;
-          // Re-initialize connection to generate new QR
-          setTimeout(() => connectToWhatsApp(), 5000);
+          // Re-initialize connection to generate fresh QR
+          reconnectTimeout = setTimeout(() => connectToWhatsApp(), 3000);
         } else if (shouldReconnect) {
           logger.info('Attempting automatic reconnect in 5 seconds...');
-          setTimeout(() => connectToWhatsApp(), 5000);
+          reconnectTimeout = setTimeout(() => connectToWhatsApp(), 5000);
         }
       }
     });
@@ -112,8 +124,47 @@ async function connectToWhatsApp() {
   } catch (err) {
     connectionStatus = 'disconnected';
     logger.error({ err }, 'Error setting up WhatsApp connection');
-    setTimeout(() => connectToWhatsApp(), 10000);
+    reconnectTimeout = setTimeout(() => connectToWhatsApp(), 10000);
   }
+}
+
+/**
+ * Reset WhatsApp session: clear state from Supabase, close socket, and restart pairing fresh
+ */
+async function resetSession() {
+  logger.warn('Resetting WhatsApp session and clearing auth state...');
+  if (reconnectTimeout) {
+    clearTimeout(reconnectTimeout);
+    reconnectTimeout = null;
+  }
+  
+  if (sock) {
+    try {
+      sock.ev.removeAllListeners('connection.update');
+      sock.ev.removeAllListeners('creds.update');
+      sock.end(undefined);
+    } catch (e) {
+      // ignore
+    }
+    sock = null;
+  }
+
+  currentQr = null;
+  connectionStatus = 'disconnected';
+
+  if (clearAuthState) {
+    await clearAuthState();
+  } else {
+    const { clearState } = await useSupabaseAuthState();
+    await clearState();
+  }
+
+  // Small pause before reconnecting fresh
+  setTimeout(() => {
+    connectToWhatsApp();
+  }, 1500);
+
+  return { success: true, message: 'Session reset successfully. Fresh QR code is generating.' };
 }
 
 /**
@@ -161,7 +212,9 @@ function getConnectionStatus() {
 
 module.exports = {
   connectToWhatsApp,
+  resetSession,
   sendMessage,
   getConnectionStatus,
   formatToWhatsAppJid,
 };
+

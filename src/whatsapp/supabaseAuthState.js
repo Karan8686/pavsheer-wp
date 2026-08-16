@@ -5,9 +5,10 @@ const logger = require('../config/logger');
 /**
  * Custom Supabase Auth State provider for Baileys.
  * Replaces local disk useMultiFileAuthState with Supabase database persistence.
+ * Optimized with batch upserts to eliminate connection bottlenecks during pairing.
  * 
  * @param {string} sessionId - Identifier for the WhatsApp session
- * @returns {Promise<{ state: { creds: any, keys: any }, saveCreds: () => Promise<void>, clearState: () => Promise<void> }>}
+ * @returns {Promise<{ state: { creds: any, keys: any }, saveCreds: (newCreds?: any) => Promise<void>, clearState: () => Promise<void> }>}
  */
 async function useSupabaseAuthState(sessionId = process.env.SESSION_ID || 'pavsheer_foods_session') {
   // Helper to serialize data with Baileys BufferJSON replacer
@@ -29,7 +30,7 @@ async function useSupabaseAuthState(sessionId = process.env.SESSION_ID || 'pavsh
         .eq('session_id', sessionId)
         .eq('key_type', keyType)
         .eq('key_id', keyId)
-        .single();
+        .maybeSingle();
 
       if (error || !data) {
         return null;
@@ -40,7 +41,7 @@ async function useSupabaseAuthState(sessionId = process.env.SESSION_ID || 'pavsh
     }
   };
 
-  // Write/Upsert a key row in Supabase
+  // Write/Upsert a single key row in Supabase
   const writeData = async (keyType, keyId, val) => {
     try {
       if (val === null || val === undefined) {
@@ -99,7 +100,7 @@ async function useSupabaseAuthState(sessionId = process.env.SESSION_ID || 'pavsh
               .in('key_id', ids.map(String));
 
             if (error) {
-              logger.error({ error, type, ids }, 'Error fetching signal keys from Supabase');
+              logger.error({ error, type, count: ids.length }, 'Error fetching signal keys from Supabase');
               return data;
             }
 
@@ -113,33 +114,79 @@ async function useSupabaseAuthState(sessionId = process.env.SESSION_ID || 'pavsh
               }
             }
           } catch (err) {
-            logger.error({ err, type, ids }, 'Exception reading keys in get()');
+            logger.error({ err, type }, 'Exception reading keys in get()');
           }
 
           return data;
         },
         set: async (data) => {
-          const tasks = [];
+          const upserts = [];
+          const deletes = [];
+
           for (const type in data) {
             for (const id in data[type]) {
               const val = data[type][id];
-              tasks.push(writeData(type, String(id), val));
+              const keyId = String(id);
+              if (val === null || val === undefined) {
+                deletes.push({ key_type: type, key_id: keyId });
+              } else {
+                upserts.push({
+                  session_id: sessionId,
+                  key_type: type,
+                  key_id: keyId,
+                  data: serialize(val),
+                  updated_at: new Date().toISOString(),
+                });
+              }
             }
           }
-          await Promise.all(tasks);
+
+          try {
+            // Batch upsert in single query instead of N individual HTTP calls
+            if (upserts.length > 0) {
+              const { error } = await supabase
+                .from('whatsapp_auth_state')
+                .upsert(upserts, { onConflict: 'session_id,key_type,key_id' });
+
+              if (error) {
+                logger.error({ error, count: upserts.length }, 'Error batch saving auth keys to Supabase');
+              }
+            }
+
+            // Execute deletes
+            if (deletes.length > 0) {
+              for (const d of deletes) {
+                await supabase
+                  .from('whatsapp_auth_state')
+                  .delete()
+                  .eq('session_id', sessionId)
+                  .eq('key_type', d.key_type)
+                  .eq('key_id', d.key_id);
+              }
+            }
+          } catch (err) {
+            logger.error({ err }, 'Exception batch saving auth keys');
+          }
         },
       },
     },
-    saveCreds: async () => {
+    saveCreds: async (newCreds) => {
+      if (newCreds && typeof newCreds === 'object') {
+        Object.assign(creds, newCreds);
+      }
       await writeData('creds', '', creds);
     },
     clearState: async () => {
       try {
-        await supabase
+        const { error } = await supabase
           .from('whatsapp_auth_state')
           .delete()
           .eq('session_id', sessionId);
-        logger.info({ sessionId }, 'Cleared WhatsApp session auth state from Supabase');
+        if (error) {
+          logger.error({ error, sessionId }, 'Error clearing session auth state from Supabase');
+        } else {
+          logger.info({ sessionId }, 'Cleared WhatsApp session auth state from Supabase');
+        }
       } catch (err) {
         logger.error({ err, sessionId }, 'Failed to clear session auth state');
       }
@@ -148,3 +195,4 @@ async function useSupabaseAuthState(sessionId = process.env.SESSION_ID || 'pavsh
 }
 
 module.exports = { useSupabaseAuthState };
+
