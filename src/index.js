@@ -4,7 +4,7 @@ const cors = require('cors');
 const logger = require('./config/logger');
 const salesRouter = require('./routes/sales');
 const errorHandler = require('./middleware/errorHandler');
-const { connectToWhatsApp } = require('./whatsapp/connection');
+const { connectToWhatsApp, getConnectionStatus } = require('./whatsapp/connection');
 const { initOrderRealtimeListener } = require('./listeners/orderRealtimeListener');
 
 const app = express();
@@ -26,6 +26,224 @@ app.get('/health', (req, res) => {
   });
 });
 
+// Serve live QR code page for remote client scanning
+app.get('/qr', (req, res) => {
+  const { status, qr } = getConnectionStatus();
+
+  if (status === 'connected') {
+    return res.send(`
+      <!DOCTYPE html>
+      <html lang="en">
+        <head>
+          <meta charset="UTF-8">
+          <meta name="viewport" content="width=device-width, initial-scale=1.0">
+          <title>WhatsApp Status - Connected</title>
+          <style>
+            body {
+              display: flex;
+              flex-direction: column;
+              align-items: center;
+              justify-content: center;
+              min-height: 100vh;
+              margin: 0;
+              font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+              background-color: #f0f2f5;
+              color: #111b21;
+              text-align: center;
+              padding: 20px;
+              box-sizing: border-box;
+            }
+            .card {
+              background: white;
+              padding: 40px 36px;
+              border-radius: 16px;
+              box-shadow: 0 4px 24px rgba(0,0,0,0.08);
+              max-width: 420px;
+              width: 100%;
+            }
+            .status-badge {
+              display: inline-block;
+              background: #e7f8ee;
+              color: #0b8457;
+              padding: 6px 16px;
+              border-radius: 20px;
+              font-weight: 600;
+              font-size: 14px;
+              margin-bottom: 16px;
+            }
+            h2 { margin: 0 0 10px 0; color: #111b21; }
+            p { color: #54656f; font-size: 15px; margin: 6px 0; line-height: 1.5; }
+          </style>
+        </head>
+        <body>
+          <div class="card">
+            <span class="status-badge">✅ Connected</span>
+            <h2>WhatsApp is Connected</h2>
+            <p>Pavsheer Foods WhatsApp bot is active and ready to deliver receipts.</p>
+          </div>
+        </body>
+      </html>
+    `);
+  }
+
+  if (!qr) {
+    return res.send(`
+      <!DOCTYPE html>
+      <html lang="en">
+        <head>
+          <meta charset="UTF-8">
+          <meta http-equiv="refresh" content="5">
+          <meta name="viewport" content="width=device-width, initial-scale=1.0">
+          <title>Scan WhatsApp QR - Initializing</title>
+          <style>
+            body {
+              display: flex;
+              flex-direction: column;
+              align-items: center;
+              justify-content: center;
+              min-height: 100vh;
+              margin: 0;
+              font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+              background-color: #f0f2f5;
+              color: #111b21;
+              text-align: center;
+              padding: 20px;
+              box-sizing: border-box;
+            }
+            .card {
+              background: white;
+              padding: 40px 36px;
+              border-radius: 16px;
+              box-shadow: 0 4px 24px rgba(0,0,0,0.08);
+              max-width: 420px;
+              width: 100%;
+            }
+            .spinner {
+              border: 4px solid #f3f3f3;
+              border-top: 4px solid #00a884;
+              border-radius: 50%;
+              width: 40px;
+              height: 40px;
+              animation: spin 1s linear infinite;
+              margin: 0 auto 20px auto;
+            }
+            @keyframes spin { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }
+            h2 { margin: 0 0 10px 0; color: #111b21; }
+            p { color: #54656f; font-size: 15px; margin: 6px 0; line-height: 1.5; }
+          </style>
+        </head>
+        <body>
+          <div class="card">
+            <div class="spinner"></div>
+            <h2>WhatsApp is Initializing</h2>
+            <p>Waiting for QR code generation or reconnecting...</p>
+            <p style="font-size: 13px; color: #8696a0; margin-top: 14px;">Auto-refreshing every 5 seconds.</p>
+          </div>
+        </body>
+      </html>
+    `);
+  }
+
+  res.send(`
+    <!DOCTYPE html>
+    <html lang="en">
+      <head>
+        <meta charset="UTF-8">
+        <meta http-equiv="refresh" content="5">
+        <meta name="viewport" content="width=device-width, initial-scale=1.0">
+        <title>Scan WhatsApp QR</title>
+        <script src="https://cdn.jsdelivr.net/npm/qrcode/build/qrcode.min.js"></script>
+        <style>
+          body {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            min-height: 100vh;
+            margin: 0;
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            background-color: #f0f2f5;
+            color: #111b21;
+            text-align: center;
+            padding: 20px;
+            box-sizing: border-box;
+          }
+          .card {
+            background: white;
+            padding: 32px 28px;
+            border-radius: 16px;
+            box-shadow: 0 4px 24px rgba(0,0,0,0.08);
+            max-width: 440px;
+            width: 100%;
+          }
+          h2 { margin: 0 0 8px 0; color: #111b21; font-size: 22px; }
+          .canvas-wrapper {
+            margin: 18px auto;
+            padding: 12px;
+            background: #fff;
+            border: 1px solid #e9edef;
+            border-radius: 12px;
+            display: inline-block;
+          }
+          canvas {
+            display: block;
+            border-radius: 4px;
+          }
+          .instructions {
+            text-align: left;
+            background: #f8f9fa;
+            border-radius: 10px;
+            padding: 14px 18px;
+            margin-top: 14px;
+            font-size: 13px;
+            color: #3b4a54;
+            line-height: 1.6;
+          }
+          .instructions ol {
+            margin: 6px 0 0 0;
+            padding-left: 18px;
+          }
+          .refresh-hint {
+            color: #8696a0;
+            font-size: 12px;
+            margin-top: 14px;
+          }
+        </style>
+      </head>
+      <body>
+        <div class="card">
+          <h2>Scan WhatsApp QR Code</h2>
+          <div class="canvas-wrapper">
+            <canvas id="canvas"></canvas>
+          </div>
+          <div class="instructions">
+            <strong>How to link:</strong>
+            <ol>
+              <li>Open <strong>WhatsApp</strong> on your mobile phone</li>
+              <li>Tap <strong>Settings (⚙️)</strong> or <strong>Menu (⋮)</strong></li>
+              <li>Select <strong>Linked Devices</strong> &rarr; <strong>Link a Device</strong></li>
+              <li>Point your camera at this QR code</li>
+            </ol>
+          </div>
+          <p class="refresh-hint">🔄 This page automatically refreshes every 5 seconds.</p>
+          <script>
+            QRCode.toCanvas(document.getElementById('canvas'), "${qr}", {
+              width: 280,
+              margin: 2,
+              color: {
+                dark: '#000000',
+                light: '#ffffff'
+              }
+            }, function (error) {
+              if (error) console.error('QR Render Error:', error);
+            });
+          </script>
+        </div>
+      </body>
+    </html>
+  `);
+});
+
 // API Routes
 app.use(salesRouter);
 
@@ -38,6 +256,7 @@ async function startServer() {
     app.listen(PORT, () => {
       logger.info(`🚀 Pavsheer Foods WhatsApp Backend running on port ${PORT}`);
       logger.info(`Health check: http://localhost:${PORT}/health`);
+      logger.info(`WhatsApp QR page: http://localhost:${PORT}/qr`);
     });
 
     // 1. Initialize WhatsApp connection (Supabase auth state)
