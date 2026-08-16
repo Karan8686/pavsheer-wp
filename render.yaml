@@ -1,0 +1,26 @@
+services:
+  - type: web
+    name: pavsheer-foods-whatsapp-backend
+    env: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    envVars:
+      - key: API_KEY
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_KEY
+        sync: false
+      - key: SESSION_ID
+        value: pavsheer_foods_session
+      - key: STORE_NAME
+        value: Pavsheer Foods
+      - key: ENABLE_REALTIME_LISTENER
+        value: "true"
+      - key: MAX_DAILY_SENDS
+        value: "100"
+      - key: MIN_SEND_DELAY_MS
+        value: "3000"
+      - key: MAX_SEND_DELAY_MS
+        value: "6000"
