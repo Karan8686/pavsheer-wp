@@ -66,8 +66,8 @@ async function connectToWhatsApp() {
       markOnlineOnConnect: false,
       generateHighQualityLinkPreview: false,
       connectTimeoutMs: 60000,
-      defaultQueryTimeoutMs: 60000,
-      keepAliveIntervalMs: 25000,
+      defaultQueryTimeoutMs: 90000,
+      keepAliveIntervalMs: 30000,
       qrTimeout: 60000,
       getMessage: async () => undefined,
     });
@@ -101,11 +101,13 @@ async function connectToWhatsApp() {
       if (connection === 'close') {
         connectionStatus = 'disconnected';
         const statusCode = lastDisconnect?.error?.output?.statusCode;
-        const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
+        const reason = lastDisconnect?.error?.message || '';
+        const isConflict = statusCode === 440 || reason.toLowerCase().includes('conflict');
+        const isLoggedOut = statusCode === DisconnectReason.loggedOut;
 
-        logger.warn({ statusCode, reason: lastDisconnect?.error?.message }, 'WhatsApp connection closed');
+        logger.warn({ statusCode, reason }, 'WhatsApp connection closed');
 
-        if (statusCode === DisconnectReason.loggedOut) {
+        if (isLoggedOut) {
           logger.error('Session logged out from WhatsApp handset. Clearing auth state in Supabase...');
           if (clearAuthState) {
             await clearAuthState();
@@ -113,7 +115,11 @@ async function connectToWhatsApp() {
           currentQr = null;
           // Re-initialize connection to generate fresh QR
           reconnectTimeout = setTimeout(() => connectToWhatsApp(), 3000);
-        } else if (shouldReconnect) {
+        } else if (isConflict) {
+          logger.error('⚠️ Conflict detected: Another instance of this bot is connected to WhatsApp (e.g. Render production server vs local machine). Only one active connection is allowed per session.');
+          logger.info('Waiting 15 seconds before retry to avoid connection fighting loop...');
+          reconnectTimeout = setTimeout(() => connectToWhatsApp(), 15000);
+        } else {
           logger.info('Attempting automatic reconnect in 5 seconds...');
           reconnectTimeout = setTimeout(() => connectToWhatsApp(), 5000);
         }
