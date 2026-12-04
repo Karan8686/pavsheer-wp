@@ -111,6 +111,8 @@ async function connectToWhatsApp(accountKey = 'foods') {
       logger: logger.child({ module: 'baileys', account: session.key }),
       browser: Browsers.ubuntu('Chrome'),
       syncFullHistory: false,
+      fireInitQueries: false,
+      shouldSyncHistoryMessage: () => false,
       markOnlineOnConnect: false,
       generateHighQualityLinkPreview: false,
       connectTimeoutMs: 60000,
@@ -191,11 +193,16 @@ async function connectToWhatsApp(accountKey = 'foods') {
 }
 
 /**
- * Initialize all configured WhatsApp sessions
+ * Initialize all configured WhatsApp sessions (staggered to avoid CPU/network spikes on startup)
  */
 async function connectAllWhatsApp() {
   const keys = Object.keys(ACCOUNTS);
-  await Promise.all(keys.map((key) => connectToWhatsApp(key)));
+  for (let i = 0; i < keys.length; i++) {
+    await connectToWhatsApp(keys[i]);
+    if (i < keys.length - 1) {
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+    }
+  }
 }
 
 /**
