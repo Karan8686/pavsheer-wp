@@ -2,29 +2,10 @@ const express = require('express');
 const router = express.Router();
 const { processOrderSaleNotification } = require('../services/saleNotificationService');
 const { getQueueStatus, clearQueue, enqueueMessage } = require('../whatsapp/sendQueue');
-const { getConnectionStatus } = require('../whatsapp/connection');
+const { getConnectionStatus, getAllConnectionStatuses } = require('../whatsapp/connection');
 const { formatSaleReceipt } = require('../utils/receiptFormatter');
+const { requireApiKey } = require('../middleware/auth');
 const logger = require('../config/logger');
-
-/**
- * Middleware to enforce API Key header authentication
- */
-function requireApiKey(req, res, next) {
-  const apiKey = process.env.API_KEY;
-  if (!apiKey) {
-    logger.warn('API_KEY environment variable is not configured. Protection is disabled.');
-    return next();
-  }
-
-  const clientKey = req.headers['x-api-key'] || req.headers['authorization']?.replace('Bearer ', '');
-
-  if (!clientKey || clientKey !== apiKey) {
-    logger.warn({ ip: req.ip }, 'Unauthorized API access attempt');
-    return res.status(401).json({ error: 'Unauthorized: Invalid or missing API key header (x-api-key).' });
-  }
-
-  next();
-}
 
 /**
  * POST /api/sales/notify
@@ -118,9 +99,11 @@ router.get('/api/sales/status', (req, res) => {
  * Returns current Baileys socket connection state and QR code availability
  */
 router.get('/whatsapp/connection-status', (req, res) => {
-  const conn = getConnectionStatus();
+  const account = req.query.account;
+  const conn = getConnectionStatus(account || 'foods');
   return res.status(200).json({
     connection: conn,
+    accounts: getAllConnectionStatuses(),
     timestamp: new Date().toISOString(),
   });
 });
