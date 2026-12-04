@@ -24,5 +24,30 @@ const supabase = createClient(
   }
 );
 
-module.exports = { supabase };
+// Separate Supabase client for Gym project
+const gymSupabaseUrl = process.env.GYM_SUPABASE_URL;
+const gymSupabaseKey =
+  process.env.GYM_SUPABASE_SERVICE_ROLE_KEY ||
+  process.env.GYM_SUPABASE_SERVICE_KEY ||
+  process.env.GYM_SUPABASE_KEY;
 
+if (!gymSupabaseUrl || !gymSupabaseKey) {
+  logger.warn('⚠️ GYM_SUPABASE_URL or GYM_SUPABASE_SERVICE_KEY is not configured. Gym endpoints will fall back to default Supabase client.');
+}
+
+const gymSupabase =
+  gymSupabaseUrl && gymSupabaseKey
+    ? createClient(gymSupabaseUrl, gymSupabaseKey, {
+        auth: {
+          persistSession: false,
+          autoRefreshToken: false,
+        },
+      })
+    : supabase;
+
+module.exports = {
+  supabase,
+  gymSupabase,
+  gymSupabaseUrl: gymSupabaseUrl || supabaseUrl,
+  gymSupabaseKey: gymSupabaseKey || supabaseKey,
+};

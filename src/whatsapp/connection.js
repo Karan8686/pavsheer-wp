@@ -1,22 +1,64 @@
+const fs = require('fs');
 const { default: makeWASocket, DisconnectReason, fetchLatestBaileysVersion, Browsers } = require('@whiskeysockets/baileys');
 const qrcode = require('qrcode-terminal');
 const { useSupabaseAuthState } = require('./supabaseAuthState');
+const { supabase, gymSupabase } = require('../supabase/client');
 const logger = require('../config/logger');
 
-let sock = null;
-let currentQr = null;
-let connectionStatus = 'disconnected'; // 'connecting' | 'connected' | 'disconnected' | 'awaiting_qr'
-let clearAuthState = null;
-let reconnectTimeout = null;
+const ACCOUNTS = {
+  foods: {
+    key: 'foods',
+    label: process.env.STORE_NAME || 'Pavsheer Foods',
+    sessionId: process.env.SESSION_ID || 'pavsheer_foods_session',
+    getSupabaseClient: () => supabase,
+  },
+  gym: {
+    key: 'gym',
+    label: process.env.GYM_NAME || 'Gym',
+    sessionId: process.env.GYM_SESSION_ID || 'gym_session',
+    getSupabaseClient: () => gymSupabase,
+  },
+};
+
+const sessions = new Map();
+
+function getOrCreateSession(accountKey = 'foods') {
+  const key = ACCOUNTS[accountKey] ? accountKey : 'foods';
+  if (!sessions.has(key)) {
+    const config = ACCOUNTS[key];
+    sessions.set(key, {
+      key,
+      label: config.label,
+      sessionId: config.sessionId,
+      getSupabaseClient: config.getSupabaseClient,
+      sock: null,
+      currentQr: null,
+      connectionStatus: 'disconnected', // 'connecting' | 'connected' | 'disconnected' | 'awaiting_qr'
+      lastError: null,
+      clearAuthState: null,
+      reconnectTimeout: null,
+    });
+  }
+  return sessions.get(key);
+}
+
+/**
+ * Extract clean phone number from Baileys user JID (e.g. "919876543210:12@s.whatsapp.net" -> "919876543210")
+ */
+function extractLinkedPhone(sock) {
+  const rawId = sock?.user?.id;
+  if (!rawId || typeof rawId !== 'string') return null;
+  return rawId.split(':')[0].split('@')[0] || null;
+}
 
 /**
  * Format raw phone number into standard WhatsApp JID format
- * @param {string} phone 
+ * @param {string} phone
  * @returns {string|null} JID formatted string (e.g. 919876543210@s.whatsapp.net)
  */
 function formatToWhatsAppJid(phone) {
   if (!phone || typeof phone !== 'string') return null;
-  
+
   // Remove non-numeric characters
   let cleaned = phone.replace(/[^\d]/g, '');
 
@@ -24,43 +66,49 @@ function formatToWhatsAppJid(phone) {
   if (cleaned.length === 10 && /^[6-9]/.test(cleaned)) {
     cleaned = `91${cleaned}`;
   }
-  
+
   // Validate basic E.164 length rules (between 7 and 15 digits)
   if (cleaned.length < 7 || cleaned.length > 15) {
     return null;
   }
-  
+
   return `${cleaned}@s.whatsapp.net`;
 }
 
 /**
- * Initialize WhatsApp socket connection using Supabase auth state
+ * Initialize WhatsApp socket connection for a specific account using Supabase auth state
+ * @param {string} accountKey - 'foods' | 'gym'
  */
-async function connectToWhatsApp() {
+async function connectToWhatsApp(accountKey = 'foods') {
+  const session = getOrCreateSession(accountKey);
+
   try {
-    if (reconnectTimeout) {
-      clearTimeout(reconnectTimeout);
-      reconnectTimeout = null;
+    if (session.reconnectTimeout) {
+      clearTimeout(session.reconnectTimeout);
+      session.reconnectTimeout = null;
     }
 
-    connectionStatus = 'connecting';
-    logger.info('Initializing Pavsheer Foods WhatsApp connection via Supabase Auth State...');
+    session.connectionStatus = 'connecting';
+    session.lastError = null;
+    logger.info({ account: session.key, sessionId: session.sessionId }, `Initializing ${session.label} WhatsApp connection via Supabase Auth State...`);
 
-    const { state, saveCreds, clearState } = await useSupabaseAuthState();
-    clearAuthState = clearState;
+    const { state, saveCreds, clearState } = await useSupabaseAuthState(
+      session.sessionId,
+      session.getSupabaseClient()
+    );
+    session.clearAuthState = clearState;
 
     const { version, isLatest } = await fetchLatestBaileysVersion().catch(() => ({
       version: [2, 3000, 1043857760],
       isLatest: false,
     }));
-    logger.info({ version, isLatest }, 'Using Baileys version');
+    logger.info({ account: session.key, version, isLatest }, 'Using Baileys version');
 
-    sock = makeWASocket({
+    const sock = makeWASocket({
       version,
       auth: state,
       printQRInTerminal: false,
-      logger: logger.child({ module: 'baileys' }),
-      // Standard browser identity string recognized by WhatsApp Multi-Device
+      logger: logger.child({ module: 'baileys', account: session.key }),
       browser: Browsers.ubuntu('Chrome'),
       syncFullHistory: false,
       markOnlineOnConnect: false,
@@ -72,122 +120,166 @@ async function connectToWhatsApp() {
       getMessage: async () => undefined,
     });
 
+    session.sock = sock;
+
     // Save auth credentials whenever updated
     sock.ev.on('creds.update', saveCreds);
 
     // Handle connection updates
     sock.ev.on('connection.update', async (update) => {
+      // Ignore events from stale sockets replaced during reset
+      if (session.sock !== sock) return;
+
       const { connection, lastDisconnect, qr } = update;
 
       if (qr) {
-        currentQr = qr;
-        connectionStatus = 'awaiting_qr';
+        session.currentQr = qr;
+        session.connectionStatus = 'awaiting_qr';
+        session.lastError = null;
         logger.warn('====================================================');
-        logger.warn('Pavsheer Foods WhatsApp QR Code. Scan with handset:');
+        logger.warn(`${session.label} (${session.key}) WhatsApp QR Code. Scan with handset:`);
         logger.warn('====================================================');
         try {
           qrcode.generate(qr, { small: true });
         } catch (err) {
-          logger.error({ err }, 'Failed to display QR in terminal');
+          logger.error({ err, account: session.key }, 'Failed to display QR in terminal');
         }
       }
 
       if (connection === 'open') {
-        currentQr = null;
-        connectionStatus = 'connected';
-        logger.info('✅ Pavsheer Foods WhatsApp connection established successfully!');
+        session.currentQr = null;
+        session.connectionStatus = 'connected';
+        session.lastError = null;
+        logger.info({ account: session.key, linkedPhone: extractLinkedPhone(sock) }, `✅ ${session.label} WhatsApp connection established successfully!`);
       }
 
       if (connection === 'close') {
-        connectionStatus = 'disconnected';
+        session.connectionStatus = 'disconnected';
         const statusCode = lastDisconnect?.error?.output?.statusCode;
         const reason = lastDisconnect?.error?.message || '';
         const isConflict = statusCode === 440 || reason.toLowerCase().includes('conflict');
         const isLoggedOut = statusCode === DisconnectReason.loggedOut;
 
-        logger.warn({ statusCode, reason }, 'WhatsApp connection closed');
+        session.lastError = reason || (statusCode ? `Disconnected (code ${statusCode})` : 'Connection closed');
+        logger.warn({ account: session.key, statusCode, reason }, 'WhatsApp connection closed');
 
         if (isLoggedOut) {
-          logger.error('Session logged out from WhatsApp handset. Clearing auth state in Supabase...');
-          if (clearAuthState) {
-            await clearAuthState();
+          logger.error({ account: session.key }, 'Session logged out from WhatsApp handset. Clearing auth state in Supabase...');
+          if (session.clearAuthState) {
+            await session.clearAuthState();
           }
-          currentQr = null;
-          // Re-initialize connection to generate fresh QR
-          reconnectTimeout = setTimeout(() => connectToWhatsApp(), 3000);
+          session.currentQr = null;
+          session.reconnectTimeout = setTimeout(() => connectToWhatsApp(session.key), 3000);
         } else if (isConflict) {
-          logger.error('⚠️ Conflict detected: Another instance of this bot is connected to WhatsApp (e.g. Render production server vs local machine). Only one active connection is allowed per session.');
-          logger.info('Waiting 15 seconds before retry to avoid connection fighting loop...');
-          reconnectTimeout = setTimeout(() => connectToWhatsApp(), 15000);
+          logger.error({ account: session.key }, '⚠️ Conflict detected: Another instance of this bot is connected to WhatsApp.');
+          logger.info({ account: session.key }, 'Waiting 15 seconds before retry...');
+          session.reconnectTimeout = setTimeout(() => connectToWhatsApp(session.key), 15000);
         } else {
-          logger.info('Attempting automatic reconnect in 5 seconds...');
-          reconnectTimeout = setTimeout(() => connectToWhatsApp(), 5000);
+          logger.info({ account: session.key }, 'Attempting automatic reconnect in 5 seconds...');
+          session.reconnectTimeout = setTimeout(() => connectToWhatsApp(session.key), 5000);
         }
       }
     });
 
     return sock;
   } catch (err) {
-    connectionStatus = 'disconnected';
-    logger.error({ err }, 'Error setting up WhatsApp connection');
-    reconnectTimeout = setTimeout(() => connectToWhatsApp(), 10000);
+    session.connectionStatus = 'disconnected';
+    session.lastError = err.message || 'Error setting up WhatsApp connection';
+    logger.error({ err, account: session.key }, 'Error setting up WhatsApp connection');
+    session.reconnectTimeout = setTimeout(() => connectToWhatsApp(session.key), 10000);
   }
 }
 
 /**
- * Reset WhatsApp session: clear state from Supabase, close socket, and restart pairing fresh
+ * Initialize all configured WhatsApp sessions
  */
-async function resetSession() {
-  logger.warn('Resetting WhatsApp session and clearing auth state...');
-  if (reconnectTimeout) {
-    clearTimeout(reconnectTimeout);
-    reconnectTimeout = null;
+async function connectAllWhatsApp() {
+  const keys = Object.keys(ACCOUNTS);
+  await Promise.all(keys.map((key) => connectToWhatsApp(key)));
+}
+
+/**
+ * Reset or disconnect WhatsApp session for a specific account
+ * @param {string} accountKey - 'foods' | 'gym'
+ * @param {Object} [options]
+ * @param {boolean} [options.reconnect=true] - Whether to automatically start reconnecting after reset
+ * @param {boolean} [options.logout=false] - Whether to call sock.logout() before closing
+ */
+async function resetSession(accountKey = 'foods', { reconnect = true, logout = false } = {}) {
+  const session = getOrCreateSession(accountKey);
+  logger.warn({ account: session.key, reconnect, logout }, `Resetting ${session.label} WhatsApp session and clearing auth state...`);
+
+  if (session.reconnectTimeout) {
+    clearTimeout(session.reconnectTimeout);
+    session.reconnectTimeout = null;
   }
-  
-  if (sock) {
+
+  if (session.sock) {
     try {
-      sock.ev.removeAllListeners('connection.update');
-      sock.ev.removeAllListeners('creds.update');
-      sock.end(undefined);
+      session.sock.ev.removeAllListeners('connection.update');
+      session.sock.ev.removeAllListeners('creds.update');
+      if (logout && session.connectionStatus === 'connected') {
+        await session.sock.logout().catch(() => {});
+      }
+      session.sock.end(undefined);
     } catch (e) {
       // ignore
     }
-    sock = null;
+    session.sock = null;
   }
 
-  currentQr = null;
-  connectionStatus = 'disconnected';
+  session.currentQr = null;
+  session.connectionStatus = 'disconnected';
+  session.lastError = null;
 
-  if (clearAuthState) {
-    await clearAuthState();
+  if (session.clearAuthState) {
+    await session.clearAuthState();
   } else {
-    const { clearState } = await useSupabaseAuthState();
+    const { clearState } = await useSupabaseAuthState(
+      session.sessionId,
+      session.getSupabaseClient()
+    );
     await clearState();
   }
 
-  // Small pause before reconnecting fresh
-  setTimeout(() => {
-    connectToWhatsApp();
-  }, 1500);
+  if (reconnect) {
+    setTimeout(() => {
+      connectToWhatsApp(session.key);
+    }, 1500);
+  }
 
-  return { success: true, message: 'Session reset successfully. Fresh QR code is generating.' };
+  return {
+    success: true,
+    account: session.key,
+    label: session.label,
+    message: reconnect
+      ? `${session.label} session reset successfully. Fresh QR code is generating.`
+      : `${session.label} session disconnected and auth state cleared.`,
+  };
 }
 
 /**
- * Send a WhatsApp text message to a specific phone number
+ * Send a WhatsApp text or image+caption message to a specific phone number using a specific account
  * @param {string} phoneNumber - Recipient phone number (digits or E.164)
- * @param {string} message - Message text
+ * @param {string} message - Message text (or caption when sending an image)
+ * @param {string} [accountKey='foods'] - 'foods' | 'gym'
+ * @param {Object} [options]
+ * @param {Buffer} [options.imageBuffer] - Optional image buffer
+ * @param {string} [options.imagePath] - Optional local image file path
+ * @param {string} [options.imageUrl] - Optional remote image URL
  * @returns {Promise<{ success: boolean, messageId?: string, error?: string }>}
  */
-async function sendMessage(phoneNumber, message) {
-  if (!sock || connectionStatus !== 'connected') {
-    logger.error({ connectionStatus }, 'Cannot send message: WhatsApp socket is not connected');
-    return { success: false, error: `WhatsApp not connected (Status: ${connectionStatus})` };
+async function sendMessage(phoneNumber, message, accountKey = 'foods', options = {}) {
+  const session = getOrCreateSession(accountKey);
+
+  if (!session.sock || session.connectionStatus !== 'connected') {
+    logger.error({ account: session.key, connectionStatus: session.connectionStatus }, 'Cannot send message: WhatsApp socket is not connected');
+    return { success: false, error: `${session.label} WhatsApp not connected (Status: ${session.connectionStatus})` };
   }
 
   const jid = formatToWhatsAppJid(phoneNumber);
   if (!jid) {
-    logger.error({ phoneNumber }, 'Invalid phone number format provided');
+    logger.error({ account: session.key, phoneNumber }, 'Invalid phone number format provided');
     return { success: false, error: 'Invalid phone number format. Must be E.164 digits.' };
   }
 
@@ -196,31 +288,62 @@ async function sendMessage(phoneNumber, message) {
   }
 
   try {
-    const result = await sock.sendMessage(jid, { text: message });
-    logger.info({ jid, messageId: result?.key?.id }, 'WhatsApp sale receipt message sent successfully');
+    let payload = { text: message };
+
+    if (options.imageBuffer && Buffer.isBuffer(options.imageBuffer)) {
+      payload = { image: options.imageBuffer, caption: message };
+    } else if (options.imagePath && fs.existsSync(options.imagePath)) {
+      payload = { image: fs.readFileSync(options.imagePath), caption: message };
+    } else if (options.imageUrl) {
+      payload = { image: { url: options.imageUrl }, caption: message };
+    }
+
+    const result = await session.sock.sendMessage(jid, payload);
+    logger.info({ account: session.key, jid, messageId: result?.key?.id, hasImage: !!payload.image }, 'WhatsApp message sent successfully');
     return { success: true, messageId: result?.key?.id };
   } catch (err) {
-    logger.error({ err, jid }, 'Failed to send WhatsApp message via Baileys socket');
+    session.lastError = err.message || 'Send message failed';
+    logger.error({ err, account: session.key, jid }, 'Failed to send WhatsApp message via Baileys socket');
     return { success: false, error: err.message || 'Send message failed' };
   }
 }
 
 /**
- * Get current WhatsApp connection metadata
+ * Get current WhatsApp connection metadata for an account
+ * @param {string} [accountKey='foods']
  */
-function getConnectionStatus() {
+function getConnectionStatus(accountKey = 'foods') {
+  const session = getOrCreateSession(accountKey);
   return {
-    status: connectionStatus,
-    hasQr: !!currentQr,
-    qr: currentQr,
+    account: session.key,
+    label: session.label,
+    sessionId: session.sessionId,
+    status: session.connectionStatus,
+    linkedPhone: session.connectionStatus === 'connected' ? extractLinkedPhone(session.sock) : null,
+    lastError: session.lastError,
+    hasQr: !!session.currentQr,
+    qr: session.currentQr,
   };
 }
 
+/**
+ * Get connection statuses for all configured accounts
+ */
+function getAllConnectionStatuses() {
+  const result = {};
+  for (const key of Object.keys(ACCOUNTS)) {
+    result[key] = getConnectionStatus(key);
+  }
+  return result;
+}
+
 module.exports = {
+  ACCOUNTS,
   connectToWhatsApp,
+  connectAllWhatsApp,
   resetSession,
   sendMessage,
   getConnectionStatus,
+  getAllConnectionStatuses,
   formatToWhatsAppJid,
 };
-

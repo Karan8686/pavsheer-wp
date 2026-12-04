@@ -1,5 +1,5 @@
 const { initAuthCreds, BufferJSON, proto } = require('@whiskeysockets/baileys');
-const { supabase } = require('../supabase/client');
+const { supabase: defaultSupabase } = require('../supabase/client');
 const logger = require('../config/logger');
 
 /**
@@ -8,9 +8,14 @@ const logger = require('../config/logger');
  * Optimized with batch upserts to eliminate connection bottlenecks during pairing.
  * 
  * @param {string} sessionId - Identifier for the WhatsApp session
+ * @param {import('@supabase/supabase-js').SupabaseClient} [supabaseClient] - Supabase client instance
  * @returns {Promise<{ state: { creds: any, keys: any }, saveCreds: (newCreds?: any) => Promise<void>, clearState: () => Promise<void> }>}
  */
-async function useSupabaseAuthState(sessionId = process.env.SESSION_ID || 'pavsheer_foods_session') {
+async function useSupabaseAuthState(
+  sessionId = process.env.SESSION_ID || 'pavsheer_foods_session',
+  supabaseClient = defaultSupabase
+) {
+  const supabase = supabaseClient || defaultSupabase;
   // Helper to serialize data with Baileys BufferJSON replacer
   const serialize = (data) => {
     return JSON.parse(JSON.stringify(data, BufferJSON.replacer));
