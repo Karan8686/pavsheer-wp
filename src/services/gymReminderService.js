@@ -10,6 +10,23 @@ let isBatchRunning = false;
 let lastCronRunDateIst = null;
 let cronInterval = null;
 
+const bulkJobState = {
+  running: false,
+  total: 0,
+  processed: 0,
+  sent: 0,
+  failed: 0,
+  skipped: 0,
+  currentMemberName: null,
+  startedAt: null,
+  finishedAt: null,
+  error: null,
+};
+
+function getBulkStatus() {
+  return { ...bulkJobState };
+}
+
 /**
  * Resolve payment_qr.jpg from local disk or env URL
  * @returns {{ imagePath?: string, imageUrl?: string }}
@@ -35,16 +52,15 @@ function getPaymentQrMedia() {
 }
 
 /**
- * Format a date in Indian Standard Time (e.g. "04 Dec 2026")
+ * Format a date in Indian Standard Time as M/d/yyyy (matching Flutter SharingUtils)
  */
 function formatGymDate(dateInput) {
-  if (!dateInput) return 'N/A';
-  const d = new Date(dateInput);
-  if (Number.isNaN(d.getTime())) return String(dateInput);
-  return d.toLocaleDateString('en-IN', {
+  const d = dateInput ? new Date(dateInput) : new Date();
+  const valid = Number.isNaN(d.getTime()) ? new Date() : d;
+  return valid.toLocaleDateString('en-US', {
     timeZone: 'Asia/Kolkata',
-    day: '2-digit',
-    month: 'short',
+    month: 'numeric',
+    day: 'numeric',
     year: 'numeric',
   });
 }
@@ -57,38 +73,35 @@ function getIstDateString(date = new Date()) {
 }
 
 /**
- * Format Gym membership due / payment message
+ * Normalize a date input to IST YYYY-MM-DD string
+ */
+function toIstDueKey(dateInput) {
+  if (!dateInput) return getIstDateString(new Date());
+  if (/^\d{4}-\d{2}-\d{2}$/.test(String(dateInput))) return String(dateInput);
+  const d = new Date(dateInput);
+  return Number.isNaN(d.getTime()) ? getIstDateString(new Date()) : getIstDateString(d);
+}
+
+/**
+ * Format Gym membership due / payment message (matches Flutter SharingUtils.buildReminderMessage)
  */
 function formatGymReminderMessage(member = {}) {
-  const gymName = process.env.GYM_NAME || 'Gym';
+  const gymName = process.env.GYM_NAME || 'LIONS GYM';
   const name = (member.name || 'Member').trim();
-  const fee = member.membership_fees ? formatCurrency(member.membership_fees) : null;
-  const dueStr = member.due_date ? formatGymDate(member.due_date) : null;
+  const dueStr = formatGymDate(member.due_date);
 
-  const dueDateObj = member.due_date ? new Date(member.due_date) : null;
-  const isOverdue = dueDateObj && !Number.isNaN(dueDateObj.getTime()) && dueDateObj < new Date();
-
-  const lines = [
-    `🏋️ *${gymName} - Membership Reminder*`,
+  return [
+    `Hi *${name}*,`,
+    `This is reminder that your Gym Membership Fee Is Due On, ${dueStr}`,
+    'Please Make your Payment online using the QR code or at the front desk to avoid any Interruption',
+    'In your Membership ',
     '',
-    `Hello *${name}*,`,
-    isOverdue
-      ? `Your gym membership expired on *${dueStr}*. Please renew to continue your workouts without interruption.`
-      : `Your gym membership is due on *${dueStr || 'soon'}*.`,
-  ];
-
-  if (member.sr_no) {
-    lines.push(`🪪 *Member ID:* ${member.sr_no}`);
-  }
-  if (fee) {
-    lines.push(`💰 *Membership Fee:* ${fee}`);
-  }
-  if (dueStr) {
-    lines.push(`📅 *Due Date:* ${dueStr}`);
-  }
-
-  lines.push('', 'You can pay using the attached QR code and share the screenshot with us. Thank you! 💪');
-  return lines.join('\n');
+    'In Case you have already paid the fee than please Inform To the Front desk  ',
+    'or If you are not coming to the gym than reply on this message ',
+    '',
+    'Thank You ',
+    gymName,
+  ].join('\n');
 }
 
 /**
@@ -242,12 +255,51 @@ async function sendGymSingleMessage({ phone, memberId, message, attachQr = true 
 
   const result = await sendMessage(String(targetPhone), finalMessage, 'gym', qrMedia);
 
+  if (result.success && member?.id && member?.due_date) {
+    const dueKey = toIstDueKey(member.due_date);
+    await logDueReminderAttempt({
+      memberId: member.id,
+      dueDate: dueKey,
+      phone: String(targetPhone),
+      memberName: member.name,
+      status: 'sent',
+      messageId: result.messageId,
+    });
+  }
+
   return {
     ...result,
     phone: String(targetPhone),
     memberId: member?.id || memberId || null,
     attachedQr: !!(qrMedia.imagePath || qrMedia.imageUrl),
   };
+}
+
+/**
+ * Build a Set of "memberId::dueKey" keys for already-sent reminders
+ */
+async function getAlreadySentKeys(candidateIds) {
+  const alreadySentKeys = new Set();
+  if (!candidateIds || candidateIds.length === 0) return alreadySentKeys;
+
+  const cols = await getDueReminderLogColumns();
+  if (!cols.memberId) return alreadySentKeys;
+
+  const { data: existingLogs } = await gymSupabase
+    .from('due_reminder_log')
+    .select('*')
+    .in(cols.memberId, candidateIds);
+
+  for (const log of existingLogs || []) {
+    const logStatus = cols.status ? log[cols.status] : 'sent';
+    if (logStatus && logStatus !== 'sent') continue;
+    const mId = log[cols.memberId];
+    const rawDue = cols.dueDate ? log[cols.dueDate] : null;
+    const dDate = !rawDue ? '' : toIstDueKey(rawDue);
+    alreadySentKeys.add(`${mId}::${dDate}`);
+  }
+
+  return alreadySentKeys;
 }
 
 /**
@@ -303,29 +355,7 @@ async function runDueReminderBatch({ trigger = 'manual' } = {}) {
     }
 
     // Check due_reminder_log to skip anyone already sent for that due_date
-    const cols = await getDueReminderLogColumns();
-    const alreadySentKeys = new Set();
-
-    if (cols.memberId) {
-      const candidateIds = candidates.map((c) => c.id);
-      const { data: existingLogs } = await gymSupabase
-        .from('due_reminder_log')
-        .select('*')
-        .in(cols.memberId, candidateIds);
-
-      for (const log of existingLogs || []) {
-        const logStatus = cols.status ? log[cols.status] : 'sent';
-        if (logStatus && logStatus !== 'sent') continue;
-        const mId = log[cols.memberId];
-        const rawDue = cols.dueDate ? log[cols.dueDate] : null;
-        const dDate = !rawDue
-          ? ''
-          : /^\d{4}-\d{2}-\d{2}$/.test(String(rawDue))
-            ? String(rawDue)
-            : getIstDateString(new Date(rawDue));
-        alreadySentKeys.add(`${mId}::${dDate}`);
-      }
-    }
+    const alreadySentKeys = await getAlreadySentKeys(candidates.map((c) => c.id));
 
     const qrMedia = getPaymentQrMedia();
     let sentCount = 0;
@@ -334,7 +364,7 @@ async function runDueReminderBatch({ trigger = 'manual' } = {}) {
 
     for (let i = 0; i < candidates.length; i++) {
       const member = candidates[i];
-      const dueKey = getIstDateString(new Date(member.due_date));
+      const dueKey = toIstDueKey(member.due_date);
 
       if (alreadySentKeys.has(`${member.id}::${dueKey}`) || alreadySentKeys.has(`${member.id}::`)) {
         skippedCount++;
@@ -390,6 +420,144 @@ async function runDueReminderBatch({ trigger = 'manual' } = {}) {
 }
 
 /**
+ * Send bulk WhatsApp reminder messages to a specific list of memberIds sequentially
+ */
+async function runBulkExpiredMessages({ memberIds = [] } = {}) {
+  if (bulkJobState.running) {
+    return { success: false, alreadyRunning: true, status: getBulkStatus() };
+  }
+
+  const conn = getConnectionStatus('gym');
+  if (conn.status !== 'connected') {
+    return { success: false, error: `Gym WhatsApp is not connected (status: ${conn.status})` };
+  }
+
+  if (!Array.isArray(memberIds) || memberIds.length === 0) {
+    return { success: false, error: 'memberIds must be a non-empty array' };
+  }
+
+  Object.assign(bulkJobState, {
+    running: true,
+    total: memberIds.length,
+    processed: 0,
+    sent: 0,
+    failed: 0,
+    skipped: 0,
+    currentMemberName: null,
+    startedAt: new Date().toISOString(),
+    finishedAt: null,
+    error: null,
+  });
+
+  try {
+    const minDelayMs = parseInt(process.env.GYM_REMINDER_MIN_DELAY_MS || '15000', 10);
+    const maxDelayMs = parseInt(process.env.GYM_REMINDER_MAX_DELAY_MS || '45000', 10);
+
+    const { data: members, error: membersErr } = await gymSupabase
+      .from('members')
+      .select('id, sr_no, name, phone_no, membership_fees, start_date, due_date, payment_date')
+      .in('id', memberIds);
+
+    if (membersErr) {
+      throw new Error(`Failed to query members: ${membersErr.message}`);
+    }
+
+    const candidates = (members || []).filter((m) => m.phone_no && String(m.phone_no).trim() !== '');
+    bulkJobState.total = candidates.length;
+
+    if (candidates.length === 0) {
+      return { success: true, status: getBulkStatus() };
+    }
+
+    const alreadySentKeys = await getAlreadySentKeys(candidates.map((c) => c.id));
+    const qrMedia = getPaymentQrMedia();
+
+    for (let i = 0; i < candidates.length; i++) {
+      const member = candidates[i];
+      const dueKey = toIstDueKey(member.due_date);
+
+      if (alreadySentKeys.has(`${member.id}::${dueKey}`) || alreadySentKeys.has(`${member.id}::`)) {
+        bulkJobState.skipped++;
+        bulkJobState.processed++;
+        continue;
+      }
+
+      bulkJobState.currentMemberName = member.name || String(member.phone_no);
+      const text = formatGymReminderMessage(member);
+      const sendRes = await sendMessage(String(member.phone_no), text, 'gym', qrMedia);
+
+      if (sendRes.success) {
+        bulkJobState.sent++;
+        await logDueReminderAttempt({
+          memberId: member.id,
+          dueDate: dueKey,
+          phone: String(member.phone_no),
+          memberName: member.name,
+          status: 'sent',
+          messageId: sendRes.messageId,
+        });
+      } else {
+        bulkJobState.failed++;
+        await logDueReminderAttempt({
+          memberId: member.id,
+          dueDate: dueKey,
+          phone: String(member.phone_no),
+          memberName: member.name,
+          status: 'failed',
+          errorMessage: sendRes.error,
+        });
+      }
+
+      bulkJobState.processed++;
+
+      if (i < candidates.length - 1) {
+        const delay = Math.floor(Math.random() * (maxDelayMs - minDelayMs + 1)) + minDelayMs;
+        logger.debug({ delay, memberId: member.id }, 'Waiting before next bulk gym message...');
+        await new Promise((resolve) => setTimeout(resolve, delay));
+      }
+    }
+
+    return { success: true, status: getBulkStatus() };
+  } catch (err) {
+    bulkJobState.error = err.message;
+    logger.error({ err }, 'Bulk expired messages job failed');
+    return { success: false, error: err.message, status: getBulkStatus() };
+  } finally {
+    bulkJobState.running = false;
+    bulkJobState.currentMemberName = null;
+    bulkJobState.finishedAt = new Date().toISOString();
+  }
+}
+
+/**
+ * Delete 'sent' rows from due_reminder_log for specific memberIds, or all if empty
+ */
+async function resetSentLogs({ memberIds = [] } = {}) {
+  const cols = await getDueReminderLogColumns();
+  const statusCol = cols.status || 'status';
+  const memberIdCol = cols.memberId || 'member_id';
+
+  let query = gymSupabase
+    .from('due_reminder_log')
+    .delete({ count: 'exact' })
+    .eq(statusCol, 'sent');
+
+  if (Array.isArray(memberIds) && memberIds.length > 0) {
+    query = query.in(memberIdCol, memberIds);
+  }
+
+  const { count, error } = await query;
+  if (error) {
+    throw new Error(`Failed to reset sent logs: ${error.message}`);
+  }
+
+  return {
+    success: true,
+    deleted: count ?? 0,
+  };
+}
+
+/**
  * Initialize daily IST cron for Gym due-date reminders
  */
 function initGymReminderCron() {
@@ -440,5 +608,8 @@ module.exports = {
   getReminderLogs,
   sendGymSingleMessage,
   runDueReminderBatch,
+  runBulkExpiredMessages,
+  getBulkStatus,
+  resetSentLogs,
   initGymReminderCron,
 };

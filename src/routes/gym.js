@@ -9,6 +9,9 @@ const {
 const {
   sendGymSingleMessage,
   runDueReminderBatch,
+  runBulkExpiredMessages,
+  getBulkStatus,
+  resetSentLogs,
   getReminderLogs,
 } = require('../services/gymReminderService');
 const logger = require('../config/logger');
@@ -146,6 +149,87 @@ router.post('/api/whatsapp/send-reminders', requireGymAuth, async (req, res, nex
     const result = await runDueReminderBatch({ trigger: 'manual' });
     const statusCode = result.success ? 200 : 400;
     return res.status(statusCode).json(result);
+  } catch (err) {
+    next(err);
+  }
+});
+
+/**
+ * POST /api/whatsapp/send-bulk
+ * Starts background bulk WhatsApp reminder job for given memberIds.
+ */
+router.post('/api/whatsapp/send-bulk', requireGymAuth, async (req, res, next) => {
+  try {
+    const { memberIds } = req.body || {};
+
+    if (!Array.isArray(memberIds) || memberIds.length === 0) {
+      return res.status(400).json({
+        success: false,
+        error: 'Provide a non-empty memberIds array in request body.',
+      });
+    }
+
+    const currentStatus = getBulkStatus();
+    if (currentStatus.running) {
+      return res.status(409).json({
+        success: false,
+        alreadyRunning: true,
+        error: 'Bulk WhatsApp job is already running.',
+        status: currentStatus,
+      });
+    }
+
+    const conn = getConnectionStatus('gym');
+    if (conn.status !== 'connected') {
+      return res.status(400).json({
+        success: false,
+        error: `Gym WhatsApp is not connected (status: ${conn.status})`,
+      });
+    }
+
+    runBulkExpiredMessages({ memberIds }).catch((err) => {
+      logger.error({ err }, 'Async bulk expired messages job failed');
+    });
+
+    const initialState = getBulkStatus();
+    return res.status(202).json({
+      success: true,
+      ...initialState,
+      status: initialState,
+      timestamp: new Date().toISOString(),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+/**
+ * GET /api/whatsapp/bulk-status
+ * Returns current bulkJobState.
+ */
+router.get('/api/whatsapp/bulk-status', requireGymAuth, (req, res) => {
+  return res.status(200).json(getBulkStatus());
+});
+
+/**
+ * POST /api/whatsapp/reset-sent
+ * Deletes 'sent' rows from due_reminder_log for given memberIds, or all if empty.
+ */
+router.post('/api/whatsapp/reset-sent', requireGymAuth, async (req, res, next) => {
+  try {
+    const { memberIds = [] } = req.body || {};
+    if (memberIds !== undefined && !Array.isArray(memberIds)) {
+      return res.status(400).json({
+        success: false,
+        error: 'memberIds must be an array when provided.',
+      });
+    }
+
+    const result = await resetSentLogs({ memberIds });
+    return res.status(200).json({
+      ...result,
+      timestamp: new Date().toISOString(),
+    });
   } catch (err) {
     next(err);
   }
