@@ -21,6 +21,15 @@ const ACCOUNTS = {
 };
 
 const sessions = new Map();
+const connectedListeners = new Map();
+
+function onAccountConnected(accountKey, callback) {
+  if (!connectedListeners.has(accountKey)) {
+    connectedListeners.set(accountKey, new Set());
+  }
+  connectedListeners.get(accountKey).add(callback);
+  return () => connectedListeners.get(accountKey)?.delete(callback);
+}
 
 function getOrCreateSession(accountKey = 'foods') {
   const key = ACCOUNTS[accountKey] ? accountKey : 'foods';
@@ -153,6 +162,14 @@ async function connectToWhatsApp(accountKey = 'foods') {
         session.connectionStatus = 'connected';
         session.lastError = null;
         logger.info({ account: session.key, linkedPhone: extractLinkedPhone(sock) }, `✅ ${session.label} WhatsApp connection established successfully!`);
+        const listeners = connectedListeners.get(session.key);
+        if (listeners) {
+          for (const cb of listeners) {
+            Promise.resolve().then(() => cb(session.key)).catch((err) => {
+              logger.error({ err, account: session.key }, 'Error in onAccountConnected listener');
+            });
+          }
+        }
       }
 
       if (connection === 'close') {
@@ -305,6 +322,17 @@ async function sendMessage(phoneNumber, message, accountKey = 'foods', options =
       payload = { image: { url: options.imageUrl }, caption: message };
     }
 
+    if (options.simulateTyping) {
+      try {
+        await session.sock.sendPresenceUpdate('composing', jid);
+        const typingMs = 1500 + Math.floor(Math.random() * 1500);
+        await new Promise((resolve) => setTimeout(resolve, typingMs));
+        await session.sock.sendPresenceUpdate('paused', jid);
+      } catch (presenceErr) {
+        logger.debug({ err: presenceErr, account: session.key, jid }, 'Presence update skipped');
+      }
+    }
+
     const result = await session.sock.sendMessage(jid, payload);
     logger.info({ account: session.key, jid, messageId: result?.key?.id, hasImage: !!payload.image }, 'WhatsApp message sent successfully');
     return { success: true, messageId: result?.key?.id };
@@ -348,6 +376,7 @@ module.exports = {
   ACCOUNTS,
   connectToWhatsApp,
   connectAllWhatsApp,
+  onAccountConnected,
   resetSession,
   sendMessage,
   getConnectionStatus,

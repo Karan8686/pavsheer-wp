@@ -9,8 +9,9 @@ const {
 const {
   sendGymSingleMessage,
   runDueReminderBatch,
-  runBulkExpiredMessages,
+  startBulkExpiredMessages,
   getBulkStatus,
+  cancelBulkJob,
   resetSentLogs,
   getReminderLogs,
 } = require('../services/gymReminderService');
@@ -119,7 +120,7 @@ router.post('/api/whatsapp/send', requireGymAuth, async (req, res, next) => {
     });
 
     if (!result.success) {
-      return res.status(400).json(result);
+      return res.status(result.statusCode || 400).json(result);
     }
 
     return res.status(200).json(result);
@@ -169,33 +170,18 @@ router.post('/api/whatsapp/send-bulk', requireGymAuth, async (req, res, next) =>
       });
     }
 
-    const currentStatus = getBulkStatus();
-    if (currentStatus.running) {
-      return res.status(409).json({
-        success: false,
-        alreadyRunning: true,
-        error: 'Bulk WhatsApp job is already running.',
-        status: currentStatus,
+    const result = await startBulkExpiredMessages({ memberIds });
+    if (!result.success) {
+      return res.status(result.statusCode || 400).json({
+        ...result,
+        timestamp: new Date().toISOString(),
       });
     }
 
-    const conn = getConnectionStatus('gym');
-    if (conn.status !== 'connected') {
-      return res.status(400).json({
-        success: false,
-        error: `Gym WhatsApp is not connected (status: ${conn.status})`,
-      });
-    }
-
-    runBulkExpiredMessages({ memberIds }).catch((err) => {
-      logger.error({ err }, 'Async bulk expired messages job failed');
-    });
-
-    const initialState = getBulkStatus();
     return res.status(202).json({
       success: true,
-      ...initialState,
-      status: initialState,
+      ...result.status,
+      status: result.status,
       timestamp: new Date().toISOString(),
     });
   } catch (err) {
@@ -205,10 +191,34 @@ router.post('/api/whatsapp/send-bulk', requireGymAuth, async (req, res, next) =>
 
 /**
  * GET /api/whatsapp/bulk-status
- * Returns current bulkJobState.
+ * Returns current bulk job status from Supabase.
  */
-router.get('/api/whatsapp/bulk-status', requireGymAuth, (req, res) => {
-  return res.status(200).json(getBulkStatus());
+router.get('/api/whatsapp/bulk-status', requireGymAuth, async (req, res, next) => {
+  try {
+    const status = await getBulkStatus();
+    return res.status(200).json(status);
+  } catch (err) {
+    next(err);
+  }
+});
+
+/**
+ * POST /api/whatsapp/bulk-cancel
+ * Cancels the active bulk WhatsApp job and marks remaining pending rows cancelled.
+ */
+router.post('/api/whatsapp/bulk-cancel', requireGymAuth, async (req, res, next) => {
+  try {
+    const { jobId } = req.body || {};
+    const status = await cancelBulkJob({ jobId });
+    return res.status(200).json({
+      success: true,
+      ...status,
+      status,
+      timestamp: new Date().toISOString(),
+    });
+  } catch (err) {
+    next(err);
+  }
 });
 
 /**
