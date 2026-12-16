@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const { requireGymAuth } = require('../middleware/auth');
 const {
+  ACCOUNTS,
   connectToWhatsApp,
   resetSession,
   getConnectionStatus,
@@ -23,17 +24,20 @@ function mapApiStatus(internalStatus) {
 }
 
 function resolveAccount(req) {
-  const raw = req.query.account || req.body?.account;
-  return raw === 'foods' ? 'foods' : 'gym';
+  const raw = req.query.account ?? req.body?.account;
+  if (raw === undefined || raw === null || raw === '') return 'gym';
+  if (!ACCOUNTS[raw]) return null;
+  return raw;
 }
 
 /**
  * GET /api/whatsapp/status
- * Returns current connection state (connected, connecting, qr_ready, disconnected),
- * linked phone number, and last error.
  */
 router.get('/api/whatsapp/status', requireGymAuth, (req, res) => {
   const account = resolveAccount(req);
+  if (!account) {
+    return res.status(400).json({ success: false, error: 'Invalid account parameter.' });
+  }
   const conn = getConnectionStatus(account);
   return res.status(200).json({
     account: conn.account,
@@ -49,29 +53,37 @@ router.get('/api/whatsapp/status', requireGymAuth, (req, res) => {
 /**
  * Shared handler for POST /api/whatsapp/connect and GET /api/whatsapp/qr
  */
-async function handleConnectOrQr(req, res) {
-  const account = resolveAccount(req);
-  let conn = getConnectionStatus(account);
-
-  if (conn.status === 'disconnected') {
-    connectToWhatsApp(account);
-    // Wait briefly (up to 3s) for QR generation so immediate callers can receive it
-    for (let i = 0; i < 6; i++) {
-      await new Promise((r) => setTimeout(r, 500));
-      conn = getConnectionStatus(account);
-      if (conn.qr || conn.status === 'connected') break;
+async function handleConnectOrQr(req, res, next) {
+  try {
+    const account = resolveAccount(req);
+    if (!account) {
+      return res.status(400).json({ success: false, error: 'Invalid account parameter.' });
     }
-  }
+    let conn = getConnectionStatus(account);
 
-  return res.status(200).json({
-    account: conn.account,
-    label: conn.label,
-    status: mapApiStatus(conn.status),
-    linkedPhone: conn.linkedPhone,
-    qr: conn.qr || null,
-    lastError: conn.lastError,
-    timestamp: new Date().toISOString(),
-  });
+    if (conn.status === 'disconnected') {
+      connectToWhatsApp(account).catch((err) => {
+        logger.error({ err, account }, 'Async connectToWhatsApp failed');
+      });
+      for (let i = 0; i < 6; i++) {
+        await new Promise((r) => setTimeout(r, 500));
+        conn = getConnectionStatus(account);
+        if (conn.qr || conn.status === 'connected') break;
+      }
+    }
+
+    return res.status(200).json({
+      account: conn.account,
+      label: conn.label,
+      status: mapApiStatus(conn.status),
+      linkedPhone: conn.linkedPhone,
+      qr: conn.qr || null,
+      lastError: conn.lastError,
+      timestamp: new Date().toISOString(),
+    });
+  } catch (err) {
+    next(err);
+  }
 }
 
 router.post('/api/whatsapp/connect', requireGymAuth, handleConnectOrQr);
@@ -79,11 +91,13 @@ router.get('/api/whatsapp/qr', requireGymAuth, handleConnectOrQr);
 
 /**
  * POST /api/whatsapp/disconnect
- * Logs out of the WhatsApp session and clears whatsapp_auth_state.
  */
 router.post('/api/whatsapp/disconnect', requireGymAuth, async (req, res, next) => {
   try {
     const account = resolveAccount(req);
+    if (!account) {
+      return res.status(400).json({ success: false, error: 'Invalid account parameter.' });
+    }
     const result = await resetSession(account, { reconnect: false, logout: true });
     return res.status(200).json({
       ...result,
@@ -97,7 +111,6 @@ router.post('/api/whatsapp/disconnect', requireGymAuth, async (req, res, next) =
 
 /**
  * POST /api/whatsapp/send
- * Sends an immediate single message (text + payment_qr.jpg image) to a given phone / member_id.
  */
 router.post('/api/whatsapp/send', requireGymAuth, async (req, res, next) => {
   try {
@@ -131,7 +144,6 @@ router.post('/api/whatsapp/send', requireGymAuth, async (req, res, next) => {
 
 /**
  * POST /api/whatsapp/send-reminders
- * Triggers the due-date reminder batch manually.
  */
 router.post('/api/whatsapp/send-reminders', requireGymAuth, async (req, res, next) => {
   try {
@@ -148,7 +160,7 @@ router.post('/api/whatsapp/send-reminders', requireGymAuth, async (req, res, nex
     }
 
     const result = await runDueReminderBatch({ trigger: 'manual' });
-    const statusCode = result.success ? 200 : 400;
+    const statusCode = result.statusCode || (result.success ? 200 : 400);
     return res.status(statusCode).json(result);
   } catch (err) {
     next(err);
@@ -157,7 +169,6 @@ router.post('/api/whatsapp/send-reminders', requireGymAuth, async (req, res, nex
 
 /**
  * POST /api/whatsapp/send-bulk
- * Starts background bulk WhatsApp reminder job for given memberIds.
  */
 router.post('/api/whatsapp/send-bulk', requireGymAuth, async (req, res, next) => {
   try {
@@ -191,7 +202,6 @@ router.post('/api/whatsapp/send-bulk', requireGymAuth, async (req, res, next) =>
 
 /**
  * GET /api/whatsapp/bulk-status
- * Returns current bulk job status from Supabase.
  */
 router.get('/api/whatsapp/bulk-status', requireGymAuth, async (req, res, next) => {
   try {
@@ -204,7 +214,6 @@ router.get('/api/whatsapp/bulk-status', requireGymAuth, async (req, res, next) =
 
 /**
  * POST /api/whatsapp/bulk-cancel
- * Cancels the active bulk WhatsApp job and marks remaining pending rows cancelled.
  */
 router.post('/api/whatsapp/bulk-cancel', requireGymAuth, async (req, res, next) => {
   try {
@@ -223,11 +232,12 @@ router.post('/api/whatsapp/bulk-cancel', requireGymAuth, async (req, res, next) 
 
 /**
  * POST /api/whatsapp/reset-sent
- * Deletes 'sent' rows from due_reminder_log for given memberIds, or all if empty.
+ * Marks 'sent' rows as 'cancelled' in due_reminder_log for given memberIds.
+ * Requires non-empty memberIds OR explicit confirmAll: true to prevent accidental full-table reset.
  */
 router.post('/api/whatsapp/reset-sent', requireGymAuth, async (req, res, next) => {
   try {
-    const { memberIds = [] } = req.body || {};
+    const { memberIds, confirmAll = false } = req.body || {};
     if (memberIds !== undefined && !Array.isArray(memberIds)) {
       return res.status(400).json({
         success: false,
@@ -235,7 +245,15 @@ router.post('/api/whatsapp/reset-sent', requireGymAuth, async (req, res, next) =
       });
     }
 
-    const result = await resetSentLogs({ memberIds });
+    const hasIds = Array.isArray(memberIds) && memberIds.length > 0;
+    if (!hasIds && confirmAll !== true) {
+      return res.status(400).json({
+        success: false,
+        error: 'Provide a non-empty memberIds array or set confirmAll: true to reset all sent logs.',
+      });
+    }
+
+    const result = await resetSentLogs({ memberIds: memberIds || [], confirmAll: confirmAll === true });
     return res.status(200).json({
       ...result,
       timestamp: new Date().toISOString(),
@@ -247,7 +265,6 @@ router.post('/api/whatsapp/reset-sent', requireGymAuth, async (req, res, next) =
 
 /**
  * GET /api/whatsapp/logs
- * Returns recent due_reminder_log entries.
  */
 router.get('/api/whatsapp/logs', requireGymAuth, async (req, res, next) => {
   try {

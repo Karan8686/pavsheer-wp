@@ -1,24 +1,38 @@
 const { sendMessage, ACCOUNTS } = require('./connection');
 const logger = require('../config/logger');
 
-const MAX_DAILY_SENDS = parseInt(process.env.MAX_DAILY_SENDS || '100', 10);
-const MIN_SEND_DELAY_MS = parseInt(process.env.MIN_SEND_DELAY_MS || '3000', 10);
-const MAX_SEND_DELAY_MS = parseInt(process.env.MAX_SEND_DELAY_MS || '6000', 10);
+function parsePositiveInt(val, fallback) {
+  const parsed = parseInt(val, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+const MAX_DAILY_SENDS = parsePositiveInt(process.env.MAX_DAILY_SENDS, 100);
+const MIN_SEND_DELAY_MS = parsePositiveInt(process.env.MIN_SEND_DELAY_MS, 3000);
+const MAX_SEND_DELAY_MS = Math.max(MIN_SEND_DELAY_MS, parsePositiveInt(process.env.MAX_SEND_DELAY_MS, 6000));
+const RETRY_DELAY_MS = parsePositiveInt(process.env.SEND_RETRY_DELAY_MS, 3000);
 
 const queues = new Map();
+let stopping = false;
+
+function getIstDateString(date = new Date()) {
+  return date.toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+}
 
 function getAccountQueue(accountKey = 'foods') {
-  const key = ACCOUNTS[accountKey] ? accountKey : 'foods';
-  if (!queues.has(key)) {
-    queues.set(key, {
-      key,
+  if (!ACCOUNTS[accountKey]) {
+    throw new Error(`Unknown queue account key: "${accountKey}"`);
+  }
+  if (!queues.has(accountKey)) {
+    queues.set(accountKey, {
+      key: accountKey,
       items: [],
       isProcessing: false,
+      inFlightCount: 0,
       dailySentCount: 0,
-      lastResetDate: new Date().toISOString().split('T')[0],
+      lastResetDate: getIstDateString(),
     });
   }
-  return queues.get(key);
+  return queues.get(accountKey);
 }
 
 /**
@@ -29,10 +43,10 @@ function getRandomDelay() {
 }
 
 /**
- * Reset daily send counter if current date has rolled over
+ * Reset daily send counter if current IST date has rolled over
  */
 function checkDailyReset(q) {
-  const today = new Date().toISOString().split('T')[0];
+  const today = getIstDateString();
   if (today !== q.lastResetDate) {
     logger.info({ account: q.key, previousDate: q.lastResetDate, today }, 'Resetting daily WhatsApp send counter');
     q.dailySentCount = 0;
@@ -40,26 +54,38 @@ function checkDailyReset(q) {
   }
 }
 
+async function invokeCallbackSafely(cb, arg, label, context) {
+  if (typeof cb !== 'function') return;
+  try {
+    await cb(arg);
+  } catch (cbErr) {
+    logger.error({ err: cbErr, ...context }, `Queue ${label} callback threw an error`);
+  }
+}
+
+function isTransientDisconnectError(errorText) {
+  if (!errorText) return false;
+  const lower = String(errorText).toLowerCase();
+  return (
+    lower.includes('not connected') ||
+    lower.includes('connection closed') ||
+    lower.includes('timed out')
+  );
+}
+
 /**
  * Enqueue a WhatsApp message task for a specific account
- * @param {Object} payload
- * @param {string} [payload.orderId]
- * @param {string} payload.phoneNumber
- * @param {string} [payload.buyerName]
- * @param {string} payload.message
- * @param {string} [payload.account] - Optional account override ('foods' | 'gym')
- * @param {Function} [payload.onSuccess]
- * @param {Function} [payload.onError]
- * @param {string} [accountKey='foods'] - 'foods' | 'gym'
- * @returns {Promise<{ enqueued: boolean, queuePosition: number, reason?: string }>}
  */
 async function enqueueMessage(payload, accountKey = 'foods') {
   const targetAccount = payload.account || accountKey || 'foods';
   const q = getAccountQueue(targetAccount);
   checkDailyReset(q);
 
-  if (q.dailySentCount >= MAX_DAILY_SENDS) {
-    logger.warn({ account: q.key, dailySentCount: q.dailySentCount, MAX_DAILY_SENDS }, 'Daily WhatsApp send limit cap reached. Rejecting queue item.');
+  if (q.dailySentCount + q.items.length + q.inFlightCount >= MAX_DAILY_SENDS) {
+    logger.warn(
+      { account: q.key, dailySentCount: q.dailySentCount, queued: q.items.length, inFlight: q.inFlightCount, MAX_DAILY_SENDS },
+      'Daily WhatsApp send limit cap reached (including queued/in-flight items). Rejecting queue item.'
+    );
     return {
       enqueued: false,
       queuePosition: -1,
@@ -72,9 +98,10 @@ async function enqueueMessage(payload, accountKey = 'foods') {
 
   logger.info({ account: q.key, orderId: payload.orderId, phoneNumber: payload.phoneNumber, queuePosition }, 'Message enqueued for delivery');
 
-  // Trigger processing loop if not active
-  if (!q.isProcessing) {
-    processQueue(q.key);
+  if (!q.isProcessing && !stopping) {
+    processQueue(q.key).catch((err) => {
+      logger.error({ err, account: q.key }, 'Unhandled error in processQueue');
+    });
   }
 
   return {
@@ -91,54 +118,67 @@ async function processQueue(accountKey = 'foods') {
   if (q.isProcessing) return;
   q.isProcessing = true;
 
-  while (q.items.length > 0) {
-    checkDailyReset(q);
+  try {
+    while (q.items.length > 0 && !stopping) {
+      checkDailyReset(q);
 
-    if (q.dailySentCount >= MAX_DAILY_SENDS) {
-      logger.warn({ account: q.key }, 'Daily send cap reached during queue processing. Halting send loop.');
-      break;
-    }
+      if (q.dailySentCount >= MAX_DAILY_SENDS) {
+        logger.warn({ account: q.key, remaining: q.items.length }, 'Daily send cap reached during queue processing; failing remaining items.');
+        while (q.items.length > 0) {
+          const stranded = q.items.shift();
+          await invokeCallbackSafely(
+            stranded.onError,
+            { success: false, error: `Daily send cap limit reached (${MAX_DAILY_SENDS} messages/day).` },
+            'onError',
+            { account: q.key, orderId: stranded.orderId }
+          );
+        }
+        break;
+      }
 
-    const item = q.items.shift();
+      const item = q.items.shift();
+      q.inFlightCount++;
+      let result;
 
-    try {
-      logger.info({ account: q.key, orderId: item.orderId, phoneNumber: item.phoneNumber }, 'Processing queued WhatsApp message...');
-      const result = await sendMessage(item.phoneNumber, item.message, q.key);
+      try {
+        logger.info({ account: q.key, orderId: item.orderId, phoneNumber: item.phoneNumber }, 'Processing queued WhatsApp message...');
+        result = await sendMessage(item.phoneNumber, item.message, q.key);
+
+        // Single retry after short backoff on transient disconnect
+        if (!result.success && !stopping && isTransientDisconnectError(result.error)) {
+          logger.warn({ account: q.key, orderId: item.orderId }, `Transient send failure; retrying once in ${RETRY_DELAY_MS}ms...`);
+          await new Promise((resolve) => setTimeout(resolve, RETRY_DELAY_MS));
+          if (!stopping) {
+            result = await sendMessage(item.phoneNumber, item.message, q.key);
+          }
+        }
+      } catch (err) {
+        logger.error({ err, account: q.key, orderId: item.orderId }, 'Unexpected exception during sendMessage');
+        result = { success: false, error: err.message || 'Unexpected send error' };
+      } finally {
+        q.inFlightCount = Math.max(0, q.inFlightCount - 1);
+      }
 
       if (result.success) {
         q.dailySentCount++;
         logger.info({ account: q.key, orderId: item.orderId, messageId: result.messageId, dailySentCount: q.dailySentCount }, 'WhatsApp message sent successfully');
-        if (item.onSuccess) {
-          await item.onSuccess(result);
-        }
+        await invokeCallbackSafely(item.onSuccess, result, 'onSuccess', { account: q.key, orderId: item.orderId });
       } else {
         logger.error({ account: q.key, orderId: item.orderId, error: result.error }, 'Failed to send WhatsApp message from queue');
-        if (item.onError) {
-          await item.onError(result);
-        }
+        await invokeCallbackSafely(item.onError, result, 'onError', { account: q.key, orderId: item.orderId });
       }
-    } catch (err) {
-      logger.error({ err, account: q.key, item }, 'Unexpected exception during queue item processing');
-      if (item.onError) {
-        await item.onError({ success: false, error: err.message });
-      }
-    }
 
-    // Apply anti-spam random delay if queue is not empty
-    if (q.items.length > 0) {
-      const delay = getRandomDelay();
-      logger.debug({ account: q.key }, `Waiting ${delay}ms before processing next message in queue...`);
-      await new Promise((resolve) => setTimeout(resolve, delay));
+      if (q.items.length > 0 && !stopping) {
+        const delay = getRandomDelay();
+        logger.debug({ account: q.key }, `Waiting ${delay}ms before processing next message in queue...`);
+        await new Promise((resolve) => setTimeout(resolve, delay));
+      }
     }
+  } finally {
+    q.isProcessing = false;
   }
-
-  q.isProcessing = false;
 }
 
-/**
- * Returns current queue operational status for a specific account
- * @param {string} [accountKey='foods']
- */
 function getQueueStatus(accountKey = 'foods') {
   const q = getAccountQueue(accountKey);
   checkDailyReset(q);
@@ -152,10 +192,6 @@ function getQueueStatus(accountKey = 'foods') {
   };
 }
 
-/**
- * Clears pending queue items for a specific account
- * @param {string} [accountKey='foods']
- */
 function clearQueue(accountKey = 'foods') {
   const q = getAccountQueue(accountKey);
   const clearedCount = q.items.length;
@@ -164,8 +200,13 @@ function clearQueue(accountKey = 'foods') {
   return clearedCount;
 }
 
+function stopAllQueues() {
+  stopping = true;
+}
+
 module.exports = {
   enqueueMessage,
   getQueueStatus,
   clearQueue,
+  stopAllQueues,
 };

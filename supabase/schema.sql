@@ -1,6 +1,9 @@
--- DDL Schema for Pavsheer Foods WhatsApp Automation
+-- DDL Schema for Pavsheer Foods Supabase Project
+-- Run this in the Pavsheer Foods Supabase SQL Editor (requires `orders` and `buyers` tables).
 
+-- ============================================================================
 -- 1. WhatsApp Baileys Auth Session State Table
+-- ============================================================================
 CREATE TABLE IF NOT EXISTS whatsapp_auth_state (
   session_id TEXT NOT NULL,
   key_type TEXT NOT NULL,
@@ -11,11 +14,19 @@ CREATE TABLE IF NOT EXISTS whatsapp_auth_state (
   PRIMARY KEY (session_id, key_type, key_id)
 );
 
--- Index for fast lookup of session auth state
-CREATE INDEX IF NOT EXISTS idx_whatsapp_auth_state_session 
+CREATE INDEX IF NOT EXISTS idx_whatsapp_auth_state_session
 ON whatsapp_auth_state (session_id, key_type);
 
--- 2. Sale WhatsApp Receipt Log Table
+-- Enable RLS and restrict to service_role only (never expose cryptographic keys to anon/authenticated)
+ALTER TABLE whatsapp_auth_state ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS "Allow all for whatsapp_auth_state" ON whatsapp_auth_state;
+DROP POLICY IF EXISTS "Service role full access whatsapp_auth_state" ON whatsapp_auth_state;
+CREATE POLICY "Service role full access whatsapp_auth_state"
+ON whatsapp_auth_state FOR ALL TO service_role USING (true) WITH CHECK (true);
+
+-- ============================================================================
+-- 2. Pavsheer Foods: Sale WhatsApp Receipt Log Table
+-- ============================================================================
 CREATE TABLE IF NOT EXISTS sale_whatsapp_log (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   order_id UUID REFERENCES orders(id) ON DELETE SET NULL,
@@ -36,15 +47,14 @@ ON sale_whatsapp_log (order_id);
 CREATE INDEX IF NOT EXISTS idx_sale_whatsapp_log_sent_at
 ON sale_whatsapp_log (sent_at);
 
--- Disable RLS on whatsapp_auth_state (internal bot backend session state)
-ALTER TABLE whatsapp_auth_state DISABLE ROW LEVEL SECURITY;
+-- Prevent duplicate active/sent receipts for the same order_id (23505 on race)
+CREATE UNIQUE INDEX IF NOT EXISTS idx_sale_whatsapp_log_unique_active_order
+ON sale_whatsapp_log (order_id)
+WHERE order_id IS NOT NULL AND status IN ('sent', 'queued');
 
--- Or if RLS is desired, allow anon, authenticated, and service_role:
--- ALTER TABLE whatsapp_auth_state ENABLE ROW LEVEL SECURITY;
--- DROP POLICY IF EXISTS "Allow all for whatsapp_auth_state" ON whatsapp_auth_state;
--- CREATE POLICY "Allow all for whatsapp_auth_state" ON whatsapp_auth_state FOR ALL TO public, anon, authenticated, service_role USING (true) WITH CHECK (true);
-
+-- Enable RLS and restrict to service_role only (protects buyer PII)
 ALTER TABLE sale_whatsapp_log ENABLE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS "Allow all for sale_whatsapp_log" ON sale_whatsapp_log;
-CREATE POLICY "Allow all for sale_whatsapp_log" ON sale_whatsapp_log FOR ALL TO public, anon, authenticated, service_role USING (true) WITH CHECK (true);
-
+DROP POLICY IF EXISTS "Service role full access sale_whatsapp_log" ON sale_whatsapp_log;
+CREATE POLICY "Service role full access sale_whatsapp_log"
+ON sale_whatsapp_log FOR ALL TO service_role USING (true) WITH CHECK (true);

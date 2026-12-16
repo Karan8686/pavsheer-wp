@@ -2,10 +2,15 @@ services:
   - type: web
     name: pavsheer-foods-whatsapp-backend
     env: node
+    # Note: free plan sleeps after 15m inactivity, which disconnects WhatsApp sockets,
+    # Supabase Realtime, and daily cron. Upgrade to 'starter' for 24/7 operation.
     plan: free
-    buildCommand: npm install
+    buildCommand: npm install --omit=dev
     startCommand: npm start
+    healthCheckPath: /health
     envVars:
+      - key: NODE_ENV
+        value: production
       - key: API_KEY
         sync: false
       - key: SUPABASE_URL
@@ -24,3 +29,15 @@ services:
         value: "3000"
       - key: MAX_SEND_DELAY_MS
         value: "6000"
+      - key: GYM_SUPABASE_URL
+        sync: false
+      - key: GYM_SUPABASE_SERVICE_KEY
+        sync: false
+      - key: GYM_API_KEY
+        sync: false
+      - key: GYM_SESSION_ID
+        value: gym_session
+      - key: GYM_NAME
+        value: Gym
+      - key: ENABLE_GYM_REMINDER_CRON
+        value: "true"

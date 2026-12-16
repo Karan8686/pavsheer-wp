@@ -2,7 +2,7 @@ const fs = require('fs');
 const path = require('path');
 const { gymSupabase, gymSupabaseUrl, gymSupabaseKey } = require('../supabase/client');
 const { sendMessage, getConnectionStatus, onAccountConnected } = require('../whatsapp/connection');
-const { formatCurrency } = require('../utils/receiptFormatter');
+const { sanitizeWhatsAppText } = require('../utils/receiptFormatter');
 const logger = require('../config/logger');
 
 let cachedLogColumns = null;
@@ -11,14 +11,24 @@ let activeBulkJobId = null;
 let lastCronRunDateIst = null;
 let cronInterval = null;
 
-const MAX_BULK_BATCH_SIZE = parseInt(process.env.GYM_MAX_BULK_BATCH_SIZE || '50', 10);
-const MAX_DAILY_GYM_SENDS = parseInt(process.env.GYM_MAX_DAILY_SENDS || '80', 10);
-const DEFAULT_MIN_DELAY_MS = parseInt(process.env.GYM_REMINDER_MIN_DELAY_MS || '12000', 10);
-const DEFAULT_MAX_DELAY_MS = parseInt(process.env.GYM_REMINDER_MAX_DELAY_MS || '25000', 10);
-const BATCH_PAUSE_EVERY = parseInt(process.env.GYM_BATCH_PAUSE_EVERY || '15', 10);
-const BATCH_PAUSE_MIN_MS = parseInt(process.env.GYM_BATCH_PAUSE_MIN_MS || '60000', 10);
-const BATCH_PAUSE_MAX_MS = parseInt(process.env.GYM_BATCH_PAUSE_MAX_MS || '90000', 10);
-const PHONE_COOLDOWN_HOURS = parseInt(process.env.GYM_PHONE_COOLDOWN_HOURS || '24', 10);
+function parsePositiveInt(val, fallback) {
+  const parsed = parseInt(val, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+function parseNonNegativeInt(val, fallback) {
+  const parsed = parseInt(val, 10);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
+}
+
+const MAX_BULK_BATCH_SIZE = parsePositiveInt(process.env.GYM_MAX_BULK_BATCH_SIZE, 50);
+const MAX_DAILY_GYM_SENDS = parsePositiveInt(process.env.GYM_MAX_DAILY_SENDS, 80);
+const DEFAULT_MIN_DELAY_MS = parsePositiveInt(process.env.GYM_REMINDER_MIN_DELAY_MS, 12000);
+const DEFAULT_MAX_DELAY_MS = Math.max(DEFAULT_MIN_DELAY_MS, parsePositiveInt(process.env.GYM_REMINDER_MAX_DELAY_MS, 25000));
+const BATCH_PAUSE_EVERY = parseNonNegativeInt(process.env.GYM_BATCH_PAUSE_EVERY, 15);
+const BATCH_PAUSE_MIN_MS = parsePositiveInt(process.env.GYM_BATCH_PAUSE_MIN_MS, 60000);
+const BATCH_PAUSE_MAX_MS = Math.max(BATCH_PAUSE_MIN_MS, parsePositiveInt(process.env.GYM_BATCH_PAUSE_MAX_MS, 90000));
+const PHONE_COOLDOWN_HOURS = parseNonNegativeInt(process.env.GYM_PHONE_COOLDOWN_HOURS, 24);
 
 function emptyBulkStatus() {
   return {
@@ -141,8 +151,8 @@ function toIstDueKey(dateInput) {
  * Format Gym membership due / payment message (matches Flutter SharingUtils.buildReminderMessage)
  */
 function formatGymReminderMessage(member = {}) {
-  const gymName = process.env.GYM_NAME || 'LIONS GYM';
-  const name = (member.name || 'Member').trim();
+  const gymName = sanitizeWhatsAppText(process.env.GYM_NAME || 'LIONS GYM', 'LIONS GYM');
+  const name = sanitizeWhatsAppText(member.name, 'Member');
   const dueStr = formatGymDate(member.due_date);
 
   return [
@@ -329,6 +339,9 @@ async function isPhoneInCooldown(phone, hours = PHONE_COOLDOWN_HOURS) {
  * Fetch recent reminder logs from `due_reminder_log`
  */
 async function getReminderLogs(limit = 50) {
+  if (!gymSupabase) {
+    throw new Error('Gym Supabase is not configured.');
+  }
   const cols = await getDueReminderLogColumns();
   const orderCol = cols.sentAt || 'id';
 
@@ -349,6 +362,13 @@ async function getReminderLogs(limit = 50) {
  * Send an immediate single Gym message (with payment_qr.jpg attached if available)
  */
 async function sendGymSingleMessage({ phone, memberId, message, attachQr = true }) {
+  if (!gymSupabase) {
+    return { success: false, statusCode: 503, error: 'Gym Supabase is not configured.' };
+  }
+  if (isBatchRunning || activeBulkJobId !== null) {
+    return { success: false, statusCode: 409, error: 'A reminder or bulk batch is currently running.' };
+  }
+
   let targetPhone = phone;
   let member = null;
 
@@ -381,6 +401,14 @@ async function sendGymSingleMessage({ phone, memberId, message, attachQr = true 
       success: false,
       statusCode: 429,
       error: `Daily gym WhatsApp send limit reached (${MAX_DAILY_GYM_SENDS}/day).`,
+    };
+  }
+
+  if (await isPhoneInCooldown(String(targetPhone).trim())) {
+    return {
+      success: false,
+      statusCode: 429,
+      error: `Phone number is within the ${PHONE_COOLDOWN_HOURS}h cooldown window.`,
     };
   }
 
@@ -449,17 +477,22 @@ async function getAlreadySentKeys(candidateIds) {
   const cols = await getDueReminderLogColumns();
   if (!cols.memberId) return alreadySentKeys;
 
-  const { data: existingLogs } = await gymSupabase
+  const { data: existingLogs, error } = await gymSupabase
     .from('due_reminder_log')
     .select('*')
     .in(cols.memberId, candidateIds);
+
+  if (error) {
+    throw new Error(`Failed to query due_reminder_log: ${error.message}`);
+  }
 
   for (const log of existingLogs || []) {
     const logStatus = cols.status ? log[cols.status] : 'sent';
     if (logStatus && logStatus !== 'sent' && logStatus !== 'pending') continue;
     const mId = log[cols.memberId];
     const rawDue = cols.dueDate ? log[cols.dueDate] : null;
-    const dDate = !rawDue ? '' : toIstDueKey(rawDue);
+    if (!rawDue) continue;
+    const dDate = toIstDueKey(rawDue);
     alreadySentKeys.add(`${mId}::${dDate}`);
   }
 
@@ -470,8 +503,11 @@ async function getAlreadySentKeys(candidateIds) {
  * Run due-date reminder batch for expiring/due members
  */
 async function runDueReminderBatch({ trigger = 'manual' } = {}) {
+  if (!gymSupabase) {
+    return { success: false, statusCode: 503, error: 'Gym Supabase is not configured.' };
+  }
   if (isBatchRunning || activeBulkJobId !== null) {
-    return { success: false, skipped: true, reason: 'Reminder or bulk batch is already running' };
+    return { success: false, statusCode: 409, skipped: true, reason: 'Reminder or bulk batch is already running' };
   }
 
   const conn = getConnectionStatus('gym');
@@ -479,18 +515,27 @@ async function runDueReminderBatch({ trigger = 'manual' } = {}) {
     return { success: false, error: `Gym WhatsApp is not connected (status: ${conn.status})` };
   }
 
+  const initialDailyCount = await getTodayGymSentCount();
+  if (initialDailyCount >= MAX_DAILY_GYM_SENDS) {
+    return {
+      success: false,
+      statusCode: 429,
+      error: `Daily gym WhatsApp send limit reached (${MAX_DAILY_GYM_SENDS}/day).`,
+    };
+  }
+
   isBatchRunning = true;
   const startedAt = new Date().toISOString();
 
   try {
-    const upcomingDays = parseInt(process.env.GYM_REMINDER_UPCOMING_DAYS || '7', 10);
-    const overdueDays = parseInt(process.env.GYM_REMINDER_OVERDUE_DAYS || '7', 10);
-    const minDelayMs = parseInt(process.env.GYM_REMINDER_MIN_DELAY_MS || '15000', 10);
-    const maxDelayMs = parseInt(process.env.GYM_REMINDER_MAX_DELAY_MS || '45000', 10);
+    const upcomingDays = parseNonNegativeInt(process.env.GYM_REMINDER_UPCOMING_DAYS, 7);
+    const overdueDays = parseNonNegativeInt(process.env.GYM_REMINDER_OVERDUE_DAYS, 7);
+    const minDelayMs = parsePositiveInt(process.env.GYM_REMINDER_MIN_DELAY_MS, 15000);
+    const maxDelayMs = Math.max(minDelayMs, parsePositiveInt(process.env.GYM_REMINDER_MAX_DELAY_MS, 45000));
 
     const now = new Date();
-    const minDue = new Date(now.getTime() - overdueDays * 86400000).toISOString();
-    const maxDue = new Date(now.getTime() + upcomingDays * 86400000).toISOString();
+    const minDue = getIstDateString(new Date(now.getTime() - overdueDays * 86400000));
+    const maxDue = getIstDateString(new Date(now.getTime() + upcomingDays * 86400000));
 
     const { data: members, error: membersErr } = await gymSupabase
       .from('members')
@@ -518,49 +563,101 @@ async function runDueReminderBatch({ trigger = 'manual' } = {}) {
       };
     }
 
-    // Check due_reminder_log to skip anyone already sent for that due_date
     const alreadySentKeys = await getAlreadySentKeys(candidates.map((c) => c.id));
 
     const qrMedia = getPaymentQrMedia();
     let sentCount = 0;
     let skippedCount = 0;
     let failedCount = 0;
+    let abortedReason = null;
 
     for (let i = 0; i < candidates.length; i++) {
+      if (getConnectionStatus('gym').status !== 'connected') {
+        abortedReason = 'Gym WhatsApp disconnected mid-batch';
+        logger.warn({ abortedReason }, 'Aborting due-date reminder batch');
+        break;
+      }
+
+      const dailyCount = await getTodayGymSentCount();
+      if (dailyCount >= MAX_DAILY_GYM_SENDS) {
+        abortedReason = `Daily gym WhatsApp send limit reached (${MAX_DAILY_GYM_SENDS}/day)`;
+        logger.warn({ abortedReason }, 'Stopping due-date reminder batch at daily cap');
+        break;
+      }
+
       const member = candidates[i];
       const dueKey = toIstDueKey(member.due_date);
+      const phoneStr = String(member.phone_no).trim();
 
-      if (alreadySentKeys.has(`${member.id}::${dueKey}`) || alreadySentKeys.has(`${member.id}::`)) {
+      if (alreadySentKeys.has(`${member.id}::${dueKey}`)) {
         skippedCount++;
         continue;
       }
 
+      if (await isPhoneInCooldown(phoneStr)) {
+        skippedCount++;
+        continue;
+      }
+
+      const { data: pendingRow, error: pendingErr } = await logDueReminderAttempt({
+        memberId: member.id,
+        dueDate: dueKey,
+        phone: phoneStr,
+        memberName: member.name,
+        status: 'pending',
+      });
+      if (pendingErr?.code === '23505') {
+        skippedCount++;
+        continue;
+      }
+      const pendingLogId = pendingRow?.id || null;
+
       const text = formatGymReminderMessage(member);
-      const sendRes = await sendMessage(String(member.phone_no), text, 'gym', qrMedia);
+      const sendRes = await sendMessage(phoneStr, text, 'gym', qrMedia);
 
       if (sendRes.success) {
         sentCount++;
-        await logDueReminderAttempt({
-          memberId: member.id,
-          dueDate: dueKey,
-          phone: String(member.phone_no),
-          memberName: member.name,
-          status: 'sent',
-          messageId: sendRes.messageId,
-        });
+        if (pendingLogId) {
+          await updateDueReminderLogRow(pendingLogId, {
+            status: 'sent',
+            messageId: sendRes.messageId,
+            errorMessage: null,
+          });
+        } else {
+          await logDueReminderAttempt({
+            memberId: member.id,
+            dueDate: dueKey,
+            phone: phoneStr,
+            memberName: member.name,
+            status: 'sent',
+            messageId: sendRes.messageId,
+          });
+        }
       } else {
         failedCount++;
-        await logDueReminderAttempt({
-          memberId: member.id,
-          dueDate: dueKey,
-          phone: String(member.phone_no),
-          memberName: member.name,
-          status: 'failed',
-          errorMessage: sendRes.error,
-        });
+        if (pendingLogId) {
+          await updateDueReminderLogRow(pendingLogId, {
+            status: 'failed',
+            errorMessage: sendRes.error,
+          });
+        } else {
+          await logDueReminderAttempt({
+            memberId: member.id,
+            dueDate: dueKey,
+            phone: phoneStr,
+            memberName: member.name,
+            status: 'failed',
+            errorMessage: sendRes.error,
+          });
+        }
+
+        if (await isRateLimitOrLogoutError(sendRes.error)) {
+          abortedReason = `Stopped for safety: ${sendRes.error}`;
+          logger.error({ abortedReason }, 'Aborting due-date reminder batch due to rate limit/logout');
+          break;
+        }
       }
 
-      // Randomized delay between sends to avoid WhatsApp bans
       if (i < candidates.length - 1) {
         const delay = Math.floor(Math.random() * (maxDelayMs - minDelayMs + 1)) + minDelayMs;
         logger.debug({ delay, memberId: member.id }, 'Waiting before next gym due-date reminder...');
@@ -569,7 +666,7 @@ async function runDueReminderBatch({ trigger = 'manual' } = {}) {
     }
 
     return {
-      success: true,
+      success: !abortedReason,
       trigger,
       startedAt,
       finishedAt: new Date().toISOString(),
@@ -577,6 +674,7 @@ async function runDueReminderBatch({ trigger = 'manual' } = {}) {
       sent: sentCount,
       skippedAlreadyLogged: skippedCount,
       failed: failedCount,
+      ...(abortedReason ? { error: abortedReason } : {}),
     };
   } finally {
     isBatchRunning = false;
@@ -885,8 +983,14 @@ async function processBulkJob(jobId) {
  * Start a DB-backed bulk WhatsApp reminder job for a specific list of memberIds
  */
 async function startBulkExpiredMessages({ memberIds = [] } = {}) {
+  if (!gymSupabase) {
+    return { success: false, statusCode: 503, error: 'Gym Supabase is not configured.' };
+  }
   if (!Array.isArray(memberIds) || memberIds.length === 0) {
     return { success: false, statusCode: 400, error: 'memberIds must be a non-empty array' };
+  }
+  if (isBatchRunning || activeBulkJobId !== null) {
+    return { success: false, statusCode: 409, error: 'A reminder or bulk batch is already running' };
   }
 
   const uniqueIds = Array.from(new Set(memberIds.map((id) => String(id).trim()).filter(Boolean)));
@@ -914,6 +1018,14 @@ async function startBulkExpiredMessages({ memberIds = [] } = {}) {
       success: false,
       statusCode: 429,
       error: `Daily gym WhatsApp send limit reached (${MAX_DAILY_GYM_SENDS}/day).`,
+    };
+  }
+
+  if (await isPhoneInCooldown(String(targetPhone).trim())) {
+    return {
+      success: false,
+      statusCode: 429,
+      error: `Phone number is within the ${PHONE_COOLDOWN_HOURS}h cooldown window.`,
     };
   }
 
@@ -1056,7 +1168,7 @@ async function recoverAndResumeGymJobs() {
       .lt(updatedCol, staleCutoff);
 
     if (runningJob?.id) {
-      orphanQuery = orphanQuery.neq(jobIdCol, runningJob.id);
+      orphanQuery = orphanQuery.or(`${jobIdCol}.is.null,${jobIdCol}.neq.${runningJob.id}`);
     }
     await orphanQuery;
 
@@ -1075,7 +1187,15 @@ async function recoverAndResumeGymJobs() {
  * Mark 'sent' rows as 'cancelled' in due_reminder_log (preserving sent_at history
  * while allowing re-send for the current due cycle)
  */
-async function resetSentLogs({ memberIds = [] } = {}) {
+async function resetSentLogs({ memberIds = [], confirmAll = false } = {}) {
+  if (!gymSupabase) {
+    throw new Error('Gym Supabase is not configured.');
+  }
+  const hasIds = Array.isArray(memberIds) && memberIds.length > 0;
+  if (!hasIds && confirmAll !== true) {
+    throw new Error('Provide a non-empty memberIds array or set confirmAll: true to reset all sent logs.');
+  }
+
   const cols = await getDueReminderLogColumns();
   const statusCol = cols.status || 'status';
   const memberIdCol = cols.memberId || 'member_id';
@@ -1085,7 +1205,7 @@ async function resetSentLogs({ memberIds = [] } = {}) {
     .update({ [statusCol]: 'cancelled' }, { count: 'exact' })
     .eq(statusCol, 'sent');
 
-  if (Array.isArray(memberIds) && memberIds.length > 0) {
+  if (hasIds) {
     query = query.in(memberIdCol, memberIds);
   }
 
@@ -1100,6 +1220,13 @@ async function resetSentLogs({ memberIds = [] } = {}) {
   };
 }
 
+function stopGymReminderCron() {
+  if (cronInterval) {
+    clearInterval(cronInterval);
+    cronInterval = null;
+  }
+}
+
 /**
  * Initialize daily IST cron for Gym due-date reminders
  */
@@ -1108,14 +1235,14 @@ function initGymReminderCron() {
     recoverAndResumeGymJobs();
   });
 
-  const enabled = process.env.ENABLE_GYM_REMINDER_CRON !== 'false' && !!process.env.GYM_SUPABASE_URL;
+  const enabled = process.env.ENABLE_GYM_REMINDER_CRON !== 'false' && !!gymSupabase;
   if (!enabled) {
-    logger.info('Gym due-date reminder cron is disabled or GYM_SUPABASE_URL is not set.');
+    logger.info('Gym due-date reminder cron is disabled or Gym Supabase is not configured.');
     return;
   }
 
-  const targetHour = parseInt(process.env.GYM_REMINDER_CRON_HOUR_IST || '9', 10);
-  const targetMinute = parseInt(process.env.GYM_REMINDER_CRON_MINUTE_IST || '0', 10);
+  const targetHour = parseNonNegativeInt(process.env.GYM_REMINDER_CRON_HOUR_IST, 9);
+  const targetMinute = parseNonNegativeInt(process.env.GYM_REMINDER_CRON_MINUTE_IST, 0);
 
   logger.info({ targetHourIST: targetHour, targetMinuteIST: targetMinute }, '⏰ Initialized Gym daily due-date reminder cron');
 
@@ -1136,17 +1263,20 @@ function initGymReminderCron() {
     const hourIst = parseInt(getPart('hour'), 10);
     const minuteIst = parseInt(getPart('minute'), 10);
 
-    if (hourIst === targetHour && minuteIst === targetMinute && lastCronRunDateIst !== todayIst) {
-      lastCronRunDateIst = todayIst;
+    const pastTargetTime = hourIst > targetHour || (hourIst === targetHour && minuteIst >= targetMinute);
+    if (pastTargetTime && lastCronRunDateIst !== todayIst && !isBatchRunning && activeBulkJobId === null) {
       logger.info({ todayIst }, '⏰ Triggering scheduled Gym due-date reminder batch...');
       try {
         const result = await runDueReminderBatch({ trigger: 'cron' });
+        if (result.success) {
+          lastCronRunDateIst = todayIst;
+        }
         logger.info({ result }, 'Scheduled Gym due-date reminder batch finished');
       } catch (err) {
         logger.error({ err }, 'Error in scheduled Gym due-date reminder batch');
       }
     }
-  }, 60 * 1000);
+  }, 30 * 1000);
 }
 
 module.exports = {
@@ -1161,4 +1291,5 @@ module.exports = {
   recoverAndResumeGymJobs,
   resetSentLogs,
   initGymReminderCron,
+  stopGymReminderCron,
 };

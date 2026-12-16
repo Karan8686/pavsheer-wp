@@ -5,23 +5,47 @@ const logger = require('./config/logger');
 const salesRouter = require('./routes/sales');
 const gymRouter = require('./routes/gym');
 const errorHandler = require('./middleware/errorHandler');
+const { requireAdminBrowserOrApiAuth } = require('./middleware/auth');
 const {
   ACCOUNTS,
   connectAllWhatsApp,
-  getConnectionStatus,
+  disconnectAllWhatsApp,
   getAllConnectionStatuses,
   resetSession,
 } = require('./whatsapp/connection');
-const { initOrderRealtimeListener } = require('./listeners/orderRealtimeListener');
-const { initGymReminderCron } = require('./services/gymReminderService');
+const { stopAllQueues } = require('./whatsapp/sendQueue');
+const { initOrderRealtimeListener, stopOrderRealtimeListener } = require('./listeners/orderRealtimeListener');
+const { initGymReminderCron, stopGymReminderCron } = require('./services/gymReminderService');
 
 const app = express();
-const PORT = process.env.PORT || 3000;
+const PORT = parseInt(process.env.PORT || '3000', 10) || 3000;
 
 // Middlewares
-app.use(cors());
+const allowedOriginsRaw = process.env.ALLOWED_ORIGINS;
+const corsOptions = allowedOriginsRaw
+  ? {
+      origin(origin, callback) {
+        const allowed = new Set(allowedOriginsRaw.split(',').map((o) => o.trim()).filter(Boolean));
+        if (!origin || allowed.has(origin)) {
+          return callback(null, true);
+        }
+        return callback(Object.assign(new Error('Origin not allowed by CORS'), { statusCode: 403 }));
+      },
+    }
+  : undefined;
+
+app.use(cors(corsOptions));
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
+
+function escapeHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
 
 // Health Check Endpoint
 app.get('/health', (req, res) => {
@@ -46,18 +70,20 @@ app.get('/health', (req, res) => {
   });
 });
 
-// Endpoint to force reset session & purge corrupt auth keys (used by /qr page)
-app.all('/api/whatsapp/reset', async (req, res) => {
+// Endpoint to force reset session & purge corrupt auth keys (POST only, authenticated)
+app.post('/api/whatsapp/reset', requireAdminBrowserOrApiAuth, async (req, res, next) => {
   try {
-    const account = (req.query.account || req.body?.account) === 'gym' ? 'gym' : 'foods';
-    const result = await resetSession(account);
+    const rawAccount = req.query.account ?? req.body?.account ?? 'foods';
+    if (rawAccount !== 'foods' && rawAccount !== 'gym') {
+      return res.status(400).json({ success: false, error: `Unknown account: ${rawAccount}` });
+    }
+    const result = await resetSession(rawAccount);
     if (req.headers.accept && req.headers.accept.includes('text/html')) {
-      return res.redirect(`/qr?account=${account}`);
+      return res.redirect(`/qr?account=${rawAccount}`);
     }
     res.json(result);
   } catch (err) {
-    logger.error({ err }, 'Error resetting session');
-    res.status(500).json({ success: false, error: err.message });
+    next(err);
   }
 });
 
@@ -74,7 +100,7 @@ function renderAccountSwitcher(activeAccount, allStatuses) {
     return `
       <a href="/qr?account=${key}" class="tab ${isActive ? 'active' : ''}">
         <span class="dot" style="background:${dotColor};"></span>
-        <span>${info.label}</span>
+        <span>${escapeHtml(info.label)}</span>
       </a>
     `;
   });
@@ -197,11 +223,13 @@ const SHARED_QR_STYLES = `
   .btn-reset:hover { background-color: #fce8e6; }
 `;
 
-// Serve live QR code page for remote client scanning with 2-account selector
-app.get('/qr', (req, res) => {
+// Serve live QR code page for remote client scanning with 2-account selector (authenticated)
+app.get('/qr', requireAdminBrowserOrApiAuth, (req, res) => {
   const activeAccount = req.query.account === 'gym' ? 'gym' : 'foods';
   const allStatuses = getAllConnectionStatuses();
   const { status, qr, label, linkedPhone } = allStatuses[activeAccount];
+  const safeLabel = escapeHtml(label);
+  const safePhone = linkedPhone ? escapeHtml(linkedPhone) : null;
   const switcherHtml = renderAccountSwitcher(activeAccount, allStatuses);
 
   if (status === 'connected') {
@@ -211,16 +239,16 @@ app.get('/qr', (req, res) => {
         <head>
           <meta charset="UTF-8">
           <meta name="viewport" content="width=device-width, initial-scale=1.0">
-          <title>${label} - WhatsApp Connected</title>
+          <title>${safeLabel} - WhatsApp Connected</title>
           <style>${SHARED_QR_STYLES}</style>
         </head>
         <body>
           <div class="card">
             ${switcherHtml}
             <span class="status-badge">✅ Connected</span>
-            <h2>${label} is Connected</h2>
-            <p>${linkedPhone ? `Linked number: <strong>+${linkedPhone}</strong>` : 'WhatsApp session is active and ready.'}</p>
-            <form action="/api/whatsapp/reset?account=${activeAccount}" method="POST" onsubmit="return confirm('Are you sure you want to disconnect and reset the ${label} WhatsApp session?');">
+            <h2>${safeLabel} is Connected</h2>
+            <p>${safePhone ? `Linked number: <strong>+${safePhone}</strong>` : 'WhatsApp session is active and ready.'}</p>
+            <form action="/api/whatsapp/reset?account=${activeAccount}" method="POST" onsubmit="return confirm('Are you sure you want to disconnect and reset this WhatsApp session?');">
               <button type="submit" class="btn-reset">Disconnect & Re-link</button>
             </form>
           </div>
@@ -237,14 +265,14 @@ app.get('/qr', (req, res) => {
           <meta charset="UTF-8">
           <meta http-equiv="refresh" content="4">
           <meta name="viewport" content="width=device-width, initial-scale=1.0">
-          <title>${label} - Initializing QR</title>
+          <title>${safeLabel} - Initializing QR</title>
           <style>${SHARED_QR_STYLES}</style>
         </head>
         <body>
           <div class="card">
             ${switcherHtml}
             <div class="spinner"></div>
-            <h2>${label} is Initializing</h2>
+            <h2>${safeLabel} is Initializing</h2>
             <p>Generating a fresh pairing QR code...</p>
             <p class="refresh-hint">Auto-refreshing every 4 seconds.</p>
             <form action="/api/whatsapp/reset?account=${activeAccount}" method="POST">
@@ -263,21 +291,21 @@ app.get('/qr', (req, res) => {
         <meta charset="UTF-8">
         <meta http-equiv="refresh" content="5">
         <meta name="viewport" content="width=device-width, initial-scale=1.0">
-        <title>Scan ${label} WhatsApp QR</title>
+        <title>Scan ${safeLabel} WhatsApp QR</title>
         <script src="https://cdn.jsdelivr.net/npm/qrcode/build/qrcode.min.js"></script>
         <style>${SHARED_QR_STYLES}</style>
       </head>
       <body>
         <div class="card">
           ${switcherHtml}
-          <h2>Scan ${label} QR Code</h2>
+          <h2>Scan ${safeLabel} QR Code</h2>
           <div class="canvas-wrapper">
             <canvas id="canvas"></canvas>
           </div>
           <div class="instructions">
-            <strong>How to link (${label}):</strong>
+            <strong>How to link (${safeLabel}):</strong>
             <ol>
-              <li>Open <strong>WhatsApp</strong> on your ${label} mobile phone</li>
+              <li>Open <strong>WhatsApp</strong> on your ${safeLabel} mobile phone</li>
               <li>Tap <strong>Settings (⚙️)</strong> or <strong>Menu (⋮)</strong></li>
               <li>Select <strong>Linked Devices</strong> &rarr; <strong>Link a Device</strong></li>
               <li>Point your camera at this QR code</li>
@@ -309,10 +337,51 @@ app.use(gymRouter);
 // Error Handler
 app.use(errorHandler);
 
+let httpServer = null;
+let isShuttingDown = false;
+
+async function shutdown(signal, exitCode = 0) {
+  if (isShuttingDown) return;
+  isShuttingDown = true;
+  logger.info({ signal }, 'Shutting down WhatsApp Backend gracefully...');
+
+  const forceTimer = setTimeout(() => {
+    logger.error('Graceful shutdown timed out; forcing exit');
+    process.exit(1);
+  }, 10000);
+  forceTimer.unref();
+
+  try {
+    stopGymReminderCron();
+    stopAllQueues();
+    await stopOrderRealtimeListener();
+    await disconnectAllWhatsApp();
+    if (httpServer) {
+      await new Promise((resolve) => httpServer.close(resolve));
+    }
+  } catch (err) {
+    logger.error({ err }, 'Error during graceful shutdown');
+    exitCode = 1;
+  }
+
+  clearTimeout(forceTimer);
+  process.exit(exitCode);
+}
+
+process.on('SIGTERM', () => shutdown('SIGTERM', 0));
+process.on('SIGINT', () => shutdown('SIGINT', 0));
+process.on('unhandledRejection', (reason) => {
+  logger.error({ err: reason }, 'Unhandled Promise Rejection');
+});
+process.on('uncaughtException', (err) => {
+  logger.fatal({ err }, 'Uncaught Exception — shutting down');
+  shutdown('uncaughtException', 1);
+});
+
 // Start Server & Subscriptions
 async function startServer() {
   try {
-    app.listen(PORT, () => {
+    httpServer = app.listen(PORT, () => {
       logger.info(`🚀 WhatsApp Backend running on port ${PORT}`);
       logger.info(`Health check: http://localhost:${PORT}/health`);
       logger.info(`WhatsApp QR page (Foods & Gym): http://localhost:${PORT}/qr`);
@@ -332,4 +401,8 @@ async function startServer() {
   }
 }
 
-startServer();
+if (require.main === module) {
+  startServer();
+}
+
+module.exports = { app, startServer, shutdown };

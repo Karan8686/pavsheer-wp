@@ -2,7 +2,7 @@ const express = require('express');
 const router = express.Router();
 const { processOrderSaleNotification } = require('../services/saleNotificationService');
 const { getQueueStatus, clearQueue, enqueueMessage } = require('../whatsapp/sendQueue');
-const { getConnectionStatus, getAllConnectionStatuses } = require('../whatsapp/connection');
+const { ACCOUNTS, getConnectionStatus, getAllConnectionStatuses } = require('../whatsapp/connection');
 const { formatSaleReceipt } = require('../utils/receiptFormatter');
 const { requireApiKey } = require('../middleware/auth');
 const logger = require('../config/logger');
@@ -14,7 +14,7 @@ const logger = require('../config/logger');
 router.post('/api/sales/notify', requireApiKey, async (req, res, next) => {
   try {
     const orderData = req.body;
-    if (!orderData || (typeof orderData === 'object' && Object.keys(orderData).length === 0)) {
+    if (!orderData || typeof orderData !== 'object' || Object.keys(orderData).length === 0) {
       return res.status(400).json({ error: 'Missing required order payload in request body' });
     }
 
@@ -36,13 +36,13 @@ router.post('/api/sales/notify', requireApiKey, async (req, res, next) => {
  */
 router.post('/api/sales/send-single', requireApiKey, async (req, res, next) => {
   try {
-    const { phoneNumber, buyerName, items, totalAmount, paid, paymentMethod, message } = req.body;
+    const { phoneNumber, buyerName, items, totalAmount, paid, paymentMethod, message } = req.body || {};
 
     if (!phoneNumber) {
       return res.status(400).json({ error: 'Missing required field: phoneNumber in JSON body' });
     }
 
-    let textToSend = message;
+    let textToSend = typeof message === 'string' && message.trim() ? message : null;
     if (!textToSend) {
       textToSend = formatSaleReceipt({
         buyerName: buyerName || 'Customer',
@@ -56,7 +56,7 @@ router.post('/api/sales/send-single', requireApiKey, async (req, res, next) => {
     const result = await enqueueMessage({
       orderId: `manual-${Date.now()}`,
       phoneNumber: String(phoneNumber),
-      buyerName: buyerName || 'Customer',
+      buyerName: buyerName ? String(buyerName) : 'Customer',
       message: textToSend,
     });
 
@@ -74,9 +74,13 @@ router.post('/api/sales/send-single', requireApiKey, async (req, res, next) => {
  * Clears any pending messages from memory queue
  */
 router.post('/reminders/clear-queue', requireApiKey, (req, res) => {
-  const clearedCount = clearQueue();
+  const account = req.query.account || req.body?.account || 'foods';
+  if (!ACCOUNTS[account]) {
+    return res.status(400).json({ error: `Unknown account: ${account}` });
+  }
+  const clearedCount = clearQueue(account);
   return res.status(200).json({
-    message: `Cleared ${clearedCount} pending message(s) from queue`,
+    message: `Cleared ${clearedCount} pending message(s) from ${account} queue`,
     clearedCount,
     timestamp: new Date().toISOString(),
   });
@@ -84,10 +88,14 @@ router.post('/reminders/clear-queue', requireApiKey, (req, res) => {
 
 /**
  * GET /api/sales/status
- * Returns reminder queue statistics and daily cap metrics
+ * Returns reminder queue statistics and daily cap metrics (authenticated)
  */
-router.get('/api/sales/status', (req, res) => {
-  const queueStatus = getQueueStatus();
+router.get('/api/sales/status', requireApiKey, (req, res) => {
+  const account = req.query.account || 'foods';
+  if (!ACCOUNTS[account]) {
+    return res.status(400).json({ error: `Unknown account: ${account}` });
+  }
+  const queueStatus = getQueueStatus(account);
   return res.status(200).json({
     queue: queueStatus,
     timestamp: new Date().toISOString(),
@@ -96,11 +104,14 @@ router.get('/api/sales/status', (req, res) => {
 
 /**
  * GET /whatsapp/connection-status
- * Returns current Baileys socket connection state and QR code availability
+ * Returns current Baileys socket connection state (authenticated)
  */
-router.get('/whatsapp/connection-status', (req, res) => {
-  const account = req.query.account;
-  const conn = getConnectionStatus(account || 'foods');
+router.get('/whatsapp/connection-status', requireApiKey, (req, res) => {
+  const account = req.query.account || 'foods';
+  if (!ACCOUNTS[account]) {
+    return res.status(400).json({ error: `Unknown account: ${account}` });
+  }
+  const conn = getConnectionStatus(account);
   return res.status(200).json({
     connection: conn,
     accounts: getAllConnectionStatuses(),
