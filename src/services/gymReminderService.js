@@ -3,6 +3,11 @@ const path = require('path');
 const { gymSupabase, gymSupabaseUrl, gymSupabaseKey } = require('../supabase/client');
 const { sendMessage, getConnectionStatus, onAccountConnected } = require('../whatsapp/connection');
 const { sanitizeWhatsAppText } = require('../utils/receiptFormatter');
+const {
+  notifyBulkResult,
+  notifyReminderResult,
+  createBulkProgressNotifier,
+} = require('./fcmService');
 const logger = require('../config/logger');
 
 let cachedLogColumns = null;
@@ -512,7 +517,12 @@ async function runDueReminderBatch({ trigger = 'manual' } = {}) {
 
   const conn = getConnectionStatus('gym');
   if (conn.status !== 'connected') {
-    return { success: false, error: `Gym WhatsApp is not connected (status: ${conn.status})` };
+    const errorMsg = `Gym WhatsApp is not connected (status: ${conn.status})`;
+    notifyReminderResult({
+      trigger,
+      error: errorMsg,
+    }).catch((err) => logger.warn({ err }, 'FCM reminder disconnect alert failed'));
+    return { success: false, error: errorMsg };
   }
 
   const initialDailyCount = await getTodayGymSentCount();
@@ -665,6 +675,17 @@ async function runDueReminderBatch({ trigger = 'manual' } = {}) {
       }
     }
 
+    if (sentCount + failedCount > 0 || abortedReason) {
+      notifyReminderResult({
+        trigger,
+        total: candidates.length,
+        sent: sentCount,
+        failed: failedCount,
+        skipped: skippedCount,
+        ...(abortedReason ? { error: abortedReason, title: 'Gym Reminders Stopped' } : {}),
+      }).catch((err) => logger.warn({ err }, 'FCM reminder completion alert failed'));
+    }
+
     return {
       success: !abortedReason,
       trigger,
@@ -676,6 +697,12 @@ async function runDueReminderBatch({ trigger = 'manual' } = {}) {
       failed: failedCount,
       ...(abortedReason ? { error: abortedReason } : {}),
     };
+  } catch (err) {
+    notifyReminderResult({
+      trigger,
+      error: err.message,
+    }).catch((notifyErr) => logger.warn({ err: notifyErr }, 'FCM reminder error alert failed'));
+    throw err;
   } finally {
     isBatchRunning = false;
   }
@@ -722,14 +749,26 @@ async function finalizeCancelledJob(jobId) {
     .eq(jobIdCol, jobId)
     .eq(statusCol, 'pending');
 
-  await gymSupabase
+  const { data: cancelledJob } = await gymSupabase
     .from('whatsapp_bulk_jobs')
     .update({
       status: 'cancelled',
       current_member_name: null,
       finished_at: new Date().toISOString(),
     })
-    .eq('id', jobId);
+    .eq('id', jobId)
+    .select('total, processed, sent, failed, skipped')
+    .maybeSingle();
+
+  notifyBulkResult({
+    jobId,
+    status: 'cancelled',
+    total: cancelledJob?.total ?? 0,
+    processed: cancelledJob?.processed ?? 0,
+    sent: cancelledJob?.sent ?? 0,
+    failed: cancelledJob?.failed ?? 0,
+    skipped: cancelledJob?.skipped ?? 0,
+  }).catch((err) => logger.warn({ err, jobId }, 'FCM bulk cancel alert failed'));
 }
 
 async function isRateLimitOrLogoutError(errorText) {
@@ -750,6 +789,8 @@ async function processBulkJob(jobId) {
   activeBulkJobId = jobId;
 
   let sentInThisJob = 0;
+  const maybeNotifyProgress = createBulkProgressNotifier();
+  let lastKnownJob = null;
   try {
     const cols = await getDueReminderLogColumns();
     const statusCol = cols.status || 'status';
@@ -768,6 +809,7 @@ async function processBulkJob(jobId) {
       if (jobErr || !job || job.status !== 'running') {
         break;
       }
+      lastKnownJob = job;
 
       if (job.cancel_requested) {
         await finalizeCancelledJob(jobId);
@@ -776,29 +818,51 @@ async function processBulkJob(jobId) {
 
       const conn = getConnectionStatus('gym');
       if (conn.status !== 'connected') {
+        const errorMsg = `Gym WhatsApp disconnected (status: ${conn.status})`;
         await gymSupabase
           .from('whatsapp_bulk_jobs')
           .update({
             status: 'failed',
-            error: `Gym WhatsApp disconnected (status: ${conn.status})`,
+            error: errorMsg,
             current_member_name: null,
             finished_at: new Date().toISOString(),
           })
           .eq('id', jobId);
+        notifyBulkResult({
+          jobId,
+          status: 'failed',
+          total: job.total ?? 0,
+          processed: job.processed ?? 0,
+          sent: job.sent ?? 0,
+          failed: job.failed ?? 0,
+          skipped: job.skipped ?? 0,
+          error: errorMsg,
+        }).catch((err) => logger.warn({ err, jobId }, 'FCM bulk disconnect alert failed'));
         break;
       }
 
       const dailyCount = await getTodayGymSentCount();
       if (dailyCount >= MAX_DAILY_GYM_SENDS) {
+        const errorMsg = `Daily gym WhatsApp send limit reached (${MAX_DAILY_GYM_SENDS}/day).`;
         await gymSupabase
           .from('whatsapp_bulk_jobs')
           .update({
             status: 'failed',
-            error: `Daily gym WhatsApp send limit reached (${MAX_DAILY_GYM_SENDS}/day).`,
+            error: errorMsg,
             current_member_name: null,
             finished_at: new Date().toISOString(),
           })
           .eq('id', jobId);
+        notifyBulkResult({
+          jobId,
+          status: 'failed',
+          total: job.total ?? 0,
+          processed: job.processed ?? 0,
+          sent: job.sent ?? 0,
+          failed: job.failed ?? 0,
+          skipped: job.skipped ?? 0,
+          error: errorMsg,
+        }).catch((err) => logger.warn({ err, jobId }, 'FCM bulk daily limit alert failed'));
         break;
       }
 
@@ -824,6 +888,15 @@ async function processBulkJob(jobId) {
             finished_at: new Date().toISOString(),
           })
           .eq('id', jobId);
+        notifyBulkResult({
+          jobId,
+          status: 'completed',
+          total: job.total ?? 0,
+          processed: job.processed ?? 0,
+          sent: job.sent ?? 0,
+          failed: job.failed ?? 0,
+          skipped: job.skipped ?? 0,
+        }).catch((err) => logger.warn({ err, jobId }, 'FCM bulk completion alert failed'));
         break;
       }
 
@@ -839,13 +912,23 @@ async function processBulkJob(jobId) {
           status: 'skipped',
           errorMessage: 'Member missing or has no phone number',
         });
+        const nextSkipped = (job.skipped ?? 0) + 1;
+        const nextProcessed = (job.processed ?? 0) + 1;
         await gymSupabase
           .from('whatsapp_bulk_jobs')
           .update({
-            skipped: (job.skipped ?? 0) + 1,
-            processed: (job.processed ?? 0) + 1,
+            skipped: nextSkipped,
+            processed: nextProcessed,
           })
           .eq('id', jobId);
+        maybeNotifyProgress({
+          jobId,
+          processed: nextProcessed,
+          total: job.total ?? 0,
+          sent: job.sent ?? 0,
+          failed: job.failed ?? 0,
+          skipped: nextSkipped,
+        });
         continue;
       }
 
@@ -856,13 +939,23 @@ async function processBulkJob(jobId) {
           status: 'skipped',
           errorMessage: `${PHONE_COOLDOWN_HOURS}h phone cooldown active`,
         });
+        const nextSkipped = (job.skipped ?? 0) + 1;
+        const nextProcessed = (job.processed ?? 0) + 1;
         await gymSupabase
           .from('whatsapp_bulk_jobs')
           .update({
-            skipped: (job.skipped ?? 0) + 1,
-            processed: (job.processed ?? 0) + 1,
+            skipped: nextSkipped,
+            processed: nextProcessed,
           })
           .eq('id', jobId);
+        maybeNotifyProgress({
+          jobId,
+          processed: nextProcessed,
+          total: job.total ?? 0,
+          sent: job.sent ?? 0,
+          failed: job.failed ?? 0,
+          skipped: nextSkipped,
+        });
         continue;
       }
 
@@ -881,8 +974,14 @@ async function processBulkJob(jobId) {
         simulateTyping: true,
       });
 
+      let currentSent = job.sent ?? 0;
+      let currentFailed = job.failed ?? 0;
+      const currentSkipped = job.skipped ?? 0;
+      const currentProcessed = (job.processed ?? 0) + 1;
+
       if (sendRes.success) {
         sentInThisJob++;
+        currentSent++;
         await updateDueReminderLogRow(nextLog.id, {
           status: 'sent',
           messageId: sendRes.messageId,
@@ -891,11 +990,12 @@ async function processBulkJob(jobId) {
         await gymSupabase
           .from('whatsapp_bulk_jobs')
           .update({
-            sent: (job.sent ?? 0) + 1,
-            processed: (job.processed ?? 0) + 1,
+            sent: currentSent,
+            processed: currentProcessed,
           })
           .eq('id', jobId);
       } else {
+        currentFailed++;
         await updateDueReminderLogRow(nextLog.id, {
           status: 'failed',
           errorMessage: sendRes.error,
@@ -903,21 +1003,32 @@ async function processBulkJob(jobId) {
         await gymSupabase
           .from('whatsapp_bulk_jobs')
           .update({
-            failed: (job.failed ?? 0) + 1,
-            processed: (job.processed ?? 0) + 1,
+            failed: currentFailed,
+            processed: currentProcessed,
           })
           .eq('id', jobId);
 
         if (await isRateLimitOrLogoutError(sendRes.error)) {
+          const errorMsg = `Stopped for safety: ${sendRes.error}`;
           await gymSupabase
             .from('whatsapp_bulk_jobs')
             .update({
               status: 'failed',
-              error: `Stopped for safety: ${sendRes.error}`,
+              error: errorMsg,
               current_member_name: null,
               finished_at: new Date().toISOString(),
             })
             .eq('id', jobId);
+          notifyBulkResult({
+            jobId,
+            status: 'failed',
+            total: job.total ?? 0,
+            processed: currentProcessed,
+            sent: currentSent,
+            failed: currentFailed,
+            skipped: currentSkipped,
+            error: errorMsg,
+          }).catch((err) => logger.warn({ err, jobId }, 'FCM bulk safety stop alert failed'));
           break;
         }
       }
@@ -938,8 +1049,26 @@ async function processBulkJob(jobId) {
             finished_at: new Date().toISOString(),
           })
           .eq('id', jobId);
+        notifyBulkResult({
+          jobId,
+          status: 'completed',
+          total: job.total ?? 0,
+          processed: currentProcessed,
+          sent: currentSent,
+          failed: currentFailed,
+          skipped: currentSkipped,
+        }).catch((err) => logger.warn({ err, jobId }, 'FCM bulk completion alert failed'));
         break;
       }
+
+      maybeNotifyProgress({
+        jobId,
+        processed: currentProcessed,
+        total: job.total ?? 0,
+        sent: currentSent,
+        failed: currentFailed,
+        skipped: currentSkipped,
+      });
 
       const isBatchPause =
         BATCH_PAUSE_EVERY > 0 &&
@@ -974,6 +1103,16 @@ async function processBulkJob(jobId) {
         finished_at: new Date().toISOString(),
       })
       .eq('id', jobId);
+    notifyBulkResult({
+      jobId,
+      status: 'failed',
+      total: lastKnownJob?.total ?? 0,
+      processed: lastKnownJob?.processed ?? 0,
+      sent: lastKnownJob?.sent ?? 0,
+      failed: lastKnownJob?.failed ?? 0,
+      skipped: lastKnownJob?.skipped ?? 0,
+      error: err.message,
+    }).catch((notifyErr) => logger.warn({ err: notifyErr, jobId }, 'FCM bulk error alert failed'));
   } finally {
     activeBulkJobId = null;
   }
