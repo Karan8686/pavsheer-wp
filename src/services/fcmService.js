@@ -1,4 +1,5 @@
-const admin = require('firebase-admin');
+const { initializeApp, getApps, getApp, cert } = require('firebase-admin/app');
+const { getMessaging: getFirebaseMessaging } = require('firebase-admin/messaging');
 const { gymSupabase } = require('../supabase/client');
 const logger = require('../config/logger');
 
@@ -56,12 +57,12 @@ function getMessaging() {
   }
 
   try {
-    const app = admin.apps.length > 0
-      ? admin.app()
-      : admin.initializeApp({
-          credential: admin.credential.cert(serviceAccount),
+    const app = getApps().length > 0
+      ? getApp()
+      : initializeApp({
+          credential: cert(serviceAccount),
         });
-    cachedMessaging = app.messaging();
+    cachedMessaging = getFirebaseMessaging(app);
     return cachedMessaging;
   } catch (err) {
     logger.warn({ err }, 'Failed to initialize firebase-admin; FCM push notifications disabled.');

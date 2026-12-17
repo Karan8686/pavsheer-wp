@@ -256,3 +256,37 @@ test('bulk and reminder notification helpers format payloads and summary strings
   assert.equal(captured[4].notification.title, 'Gym Reminders Completed');
   assert.equal(captured[4].notification.body, 'Sent to 10/12 members (1 failed, 1 skipped)');
 });
+
+test('getMessaging initializes firebase-admin v14 modular SDK when configured', async () => {
+  const crypto = require('crypto');
+  const { getApps, deleteApp } = require('firebase-admin/app');
+  const prev = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+
+  const { privateKey } = crypto.generateKeyPairSync('rsa', {
+    modulusLength: 2048,
+    privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+    publicKeyEncoding: { type: 'spki', format: 'pem' },
+  });
+
+  process.env.FIREBASE_SERVICE_ACCOUNT_JSON = JSON.stringify({
+    project_id: 'demo-proj',
+    client_email: 'demo@demo-proj.iam.gserviceaccount.com',
+    private_key: privateKey,
+  });
+  resetFcmStateForTest();
+
+  try {
+    const messaging = getMessaging();
+    assert.ok(messaging);
+    assert.equal(typeof messaging.sendEachForMulticast, 'function');
+    assert.equal(getMessaging(), messaging);
+  } finally {
+    if (prev !== undefined) {
+      process.env.FIREBASE_SERVICE_ACCOUNT_JSON = prev;
+    } else {
+      delete process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+    }
+    resetFcmStateForTest();
+    await Promise.all(getApps().map((app) => deleteApp(app)));
+  }
+});
