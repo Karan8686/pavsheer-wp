@@ -1160,14 +1160,6 @@ async function startBulkExpiredMessages({ memberIds = [] } = {}) {
     };
   }
 
-  if (await isPhoneInCooldown(String(targetPhone).trim())) {
-    return {
-      success: false,
-      statusCode: 429,
-      error: `Phone number is within the ${PHONE_COOLDOWN_HOURS}h cooldown window.`,
-    };
-  }
-
   const { data: members, error: membersErr } = await gymSupabase
     .from('members')
     .select('id, sr_no, name, phone_no, membership_fees, start_date, due_date, payment_date')
