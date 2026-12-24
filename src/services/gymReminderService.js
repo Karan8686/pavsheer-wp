@@ -14,6 +14,9 @@ let cachedLogColumns = null;
 let isBatchRunning = false;
 let activeBulkJobId = null;
 let lastCronRunDateIst = null;
+let lastCronDisconnectAlertDateIst = null;
+let lastCronErrorAlertDateIst = null;
+let lastCronDisabledLogDateIst = null;
 let cronInterval = null;
 
 function parsePositiveInt(val, fallback) {
@@ -507,7 +510,26 @@ async function getAlreadySentKeys(candidateIds) {
 /**
  * Run due-date reminder batch for expiring/due members
  */
-async function runDueReminderBatch({ trigger = 'manual' } = {}) {
+async function isAutoSendEnabled(supabaseClient = gymSupabase) {
+  if (!supabaseClient) return false;
+  try {
+    const { data, error } = await supabaseClient
+      .from('app_config')
+      .select('value')
+      .eq('key', 'whatsapp_auto_send_enabled')
+      .maybeSingle();
+    if (error) {
+      logger.warn({ error }, 'Failed to read whatsapp_auto_send_enabled from app_config; skipping auto-send');
+      return false;
+    }
+    return String(data?.value ?? '').trim().toLowerCase() === 'true';
+  } catch (err) {
+    logger.warn({ err }, 'Error reading whatsapp_auto_send_enabled from app_config; skipping auto-send');
+    return false;
+  }
+}
+
+async function runDueReminderBatch({ trigger = 'manual', suppressDisconnectAlert = false, suppressErrorAlert = false } = {}) {
   if (!gymSupabase) {
     return { success: false, statusCode: 503, error: 'Gym Supabase is not configured.' };
   }
@@ -518,11 +540,13 @@ async function runDueReminderBatch({ trigger = 'manual' } = {}) {
   const conn = getConnectionStatus('gym');
   if (conn.status !== 'connected') {
     const errorMsg = `Gym WhatsApp is not connected (status: ${conn.status})`;
-    notifyReminderResult({
-      trigger,
-      error: errorMsg,
-    }).catch((err) => logger.warn({ err }, 'FCM reminder disconnect alert failed'));
-    return { success: false, error: errorMsg };
+    if (!suppressDisconnectAlert) {
+      notifyReminderResult({
+        trigger,
+        error: errorMsg,
+      }).catch((err) => logger.warn({ err }, 'FCM reminder disconnect alert failed'));
+    }
+    return { success: false, disconnected: true, error: errorMsg };
   }
 
   const initialDailyCount = await getTodayGymSentCount();
@@ -698,10 +722,12 @@ async function runDueReminderBatch({ trigger = 'manual' } = {}) {
       ...(abortedReason ? { error: abortedReason } : {}),
     };
   } catch (err) {
-    notifyReminderResult({
-      trigger,
-      error: err.message,
-    }).catch((notifyErr) => logger.warn({ err: notifyErr }, 'FCM reminder error alert failed'));
+    if (!suppressErrorAlert) {
+      notifyReminderResult({
+        trigger,
+        error: err.message,
+      }).catch((notifyErr) => logger.warn({ err: notifyErr }, 'FCM reminder error alert failed'));
+    }
     throw err;
   } finally {
     isBatchRunning = false;
@@ -1361,6 +1387,119 @@ function stopGymReminderCron() {
 /**
  * Initialize daily IST cron for Gym due-date reminders
  */
+function resetCronStateForTest() {
+  lastCronRunDateIst = null;
+  lastCronDisconnectAlertDateIst = null;
+  lastCronErrorAlertDateIst = null;
+  lastCronDisabledLogDateIst = null;
+}
+
+function getIstDateTimeParts(now = new Date()) {
+  const istParts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).formatToParts(now);
+
+  const getPart = (type) => istParts.find((p) => p.type === type)?.value;
+  return {
+    todayIst: `${getPart('year')}-${getPart('month')}-${getPart('day')}`,
+    hourIst: parseInt(getPart('hour'), 10),
+    minuteIst: parseInt(getPart('minute'), 10),
+  };
+}
+
+async function runCronTick({
+  now = new Date(),
+  targetHour = parseNonNegativeInt(process.env.GYM_REMINDER_CRON_HOUR_IST, 9),
+  targetMinute = parseNonNegativeInt(process.env.GYM_REMINDER_CRON_MINUTE_IST, 0),
+  deps = {},
+} = {}) {
+  const {
+    checkAutoSendEnabled = isAutoSendEnabled,
+    getStatus = getConnectionStatus,
+    notify = notifyReminderResult,
+    runBatch = runDueReminderBatch,
+  } = deps;
+
+  const { todayIst, hourIst, minuteIst } = getIstDateTimeParts(now);
+  const pastTargetTime = hourIst > targetHour || (hourIst === targetHour && minuteIst >= targetMinute);
+  if (!pastTargetTime || lastCronRunDateIst === todayIst || isBatchRunning || activeBulkJobId !== null) {
+    return { action: 'noop', todayIst };
+  }
+
+  const autoSendEnabled = await checkAutoSendEnabled();
+  if (!autoSendEnabled) {
+    if (lastCronDisabledLogDateIst !== todayIst) {
+      lastCronDisabledLogDateIst = todayIst;
+      logger.info({ todayIst }, 'Baileys auto-send is OFF; skipping scheduled Gym due-date reminders');
+    }
+    return { action: 'disabled', todayIst };
+  }
+
+  const conn = getStatus('gym');
+  if (conn.status !== 'connected') {
+    let alerted = false;
+    if (lastCronDisconnectAlertDateIst !== todayIst) {
+      lastCronDisconnectAlertDateIst = todayIst;
+      alerted = true;
+      const errorMsg = `Gym WhatsApp is not connected (status: ${conn.status}). Scan QR to send today's reminders.`;
+      Promise.resolve(
+        notify({
+          trigger: 'cron',
+          title: 'Gym WhatsApp Not Connected',
+          error: errorMsg,
+        })
+      ).catch((err) => logger.warn({ err }, 'FCM reminder disconnect alert failed'));
+    }
+    return { action: 'disconnected', alerted, todayIst, status: conn.status };
+  }
+
+  logger.info({ todayIst }, '⏰ Triggering scheduled Gym due-date reminder batch...');
+  try {
+    const result = await runBatch({
+      trigger: 'cron',
+      suppressDisconnectAlert: true,
+      suppressErrorAlert: lastCronErrorAlertDateIst === todayIst,
+    });
+    if (result?.success) {
+      lastCronRunDateIst = todayIst;
+      logger.info({ result }, 'Scheduled Gym due-date reminder batch finished');
+      return { action: 'ran', success: true, todayIst, result };
+    }
+    if (result?.disconnected && lastCronDisconnectAlertDateIst !== todayIst) {
+      lastCronDisconnectAlertDateIst = todayIst;
+      const errorMsg = result.error || "Gym WhatsApp is not connected. Scan QR to send today's reminders.";
+      Promise.resolve(
+        notify({
+          trigger: 'cron',
+          title: 'Gym WhatsApp Not Connected',
+          error: errorMsg,
+        })
+      ).catch((err) => logger.warn({ err }, 'FCM reminder disconnect alert failed'));
+      return { action: 'disconnected', alerted: true, todayIst, result };
+    }
+    logger.info({ result }, 'Scheduled Gym due-date reminder batch finished');
+    return { action: 'ran', success: false, todayIst, result };
+  } catch (err) {
+    logger.error({ err }, 'Error in scheduled Gym due-date reminder batch');
+    if (lastCronErrorAlertDateIst !== todayIst) {
+      lastCronErrorAlertDateIst = todayIst;
+      Promise.resolve(
+        notify({
+          trigger: 'cron',
+          error: err.message,
+        })
+      ).catch((notifyErr) => logger.warn({ err: notifyErr }, 'FCM reminder error alert failed'));
+    }
+    return { action: 'error', todayIst, error: err.message };
+  }
+}
+
 function initGymReminderCron() {
   onAccountConnected('gym', () => {
     recoverAndResumeGymJobs();
@@ -1377,36 +1516,10 @@ function initGymReminderCron() {
 
   logger.info({ targetHourIST: targetHour, targetMinuteIST: targetMinute }, '⏰ Initialized Gym daily due-date reminder cron');
 
-  cronInterval = setInterval(async () => {
-    const now = new Date();
-    const istParts = new Intl.DateTimeFormat('en-GB', {
-      timeZone: 'Asia/Kolkata',
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-      hour12: false,
-    }).formatToParts(now);
-
-    const getPart = (type) => istParts.find((p) => p.type === type)?.value;
-    const todayIst = `${getPart('year')}-${getPart('month')}-${getPart('day')}`;
-    const hourIst = parseInt(getPart('hour'), 10);
-    const minuteIst = parseInt(getPart('minute'), 10);
-
-    const pastTargetTime = hourIst > targetHour || (hourIst === targetHour && minuteIst >= targetMinute);
-    if (pastTargetTime && lastCronRunDateIst !== todayIst && !isBatchRunning && activeBulkJobId === null) {
-      logger.info({ todayIst }, '⏰ Triggering scheduled Gym due-date reminder batch...');
-      try {
-        const result = await runDueReminderBatch({ trigger: 'cron' });
-        if (result.success) {
-          lastCronRunDateIst = todayIst;
-        }
-        logger.info({ result }, 'Scheduled Gym due-date reminder batch finished');
-      } catch (err) {
-        logger.error({ err }, 'Error in scheduled Gym due-date reminder batch');
-      }
-    }
+  cronInterval = setInterval(() => {
+    runCronTick({ targetHour, targetMinute }).catch((err) => {
+      logger.error({ err }, 'Unhandled error in scheduled Gym cron tick');
+    });
   }, 30 * 1000);
 }
 
@@ -1421,6 +1534,9 @@ module.exports = {
   cancelBulkJob,
   recoverAndResumeGymJobs,
   resetSentLogs,
+  isAutoSendEnabled,
+  runCronTick,
+  resetCronStateForTest,
   initGymReminderCron,
   stopGymReminderCron,
 };
