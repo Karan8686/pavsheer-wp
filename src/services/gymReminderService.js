@@ -1223,6 +1223,8 @@ async function startBulkExpiredMessages({ memberIds = [] } = {}) {
   }
 
   let skippedCount = 0;
+  let failedInsertCount = 0;
+  let lastInsertError = null;
   for (const member of candidates) {
     const dueKey = toIstDueKey(member.due_date);
     const { error: insertErr } = await logDueReminderAttempt({
@@ -1235,17 +1237,47 @@ async function startBulkExpiredMessages({ memberIds = [] } = {}) {
     });
     if (insertErr?.code === '23505') {
       skippedCount++;
+    } else if (insertErr) {
+      failedInsertCount++;
+      lastInsertError = insertErr.message || String(insertErr);
     }
   }
 
-  if (skippedCount > 0) {
-    const allSkipped = skippedCount >= candidates.length;
+  if (failedInsertCount > 0 && skippedCount + failedInsertCount >= candidates.length) {
+    const errorMsg = `Failed to queue reminders: ${lastInsertError}`;
+    const { data: failedJob } = await gymSupabase
+      .from('whatsapp_bulk_jobs')
+      .update({
+        status: 'failed',
+        error: errorMsg,
+        skipped: skippedCount,
+        failed: failedInsertCount,
+        processed: skippedCount + failedInsertCount,
+        finished_at: new Date().toISOString(),
+      })
+      .eq('id', job.id)
+      .select('*')
+      .single();
+
+    return {
+      success: false,
+      statusCode: 500,
+      error: errorMsg,
+      status: mapJobRowToStatus(failedJob || job),
+    };
+  }
+
+  if (skippedCount > 0 || failedInsertCount > 0) {
+    const processedCount = skippedCount + failedInsertCount;
+    const allDone = processedCount >= candidates.length;
     const { data: updatedJob } = await gymSupabase
       .from('whatsapp_bulk_jobs')
       .update({
         skipped: skippedCount,
-        processed: skippedCount,
-        ...(allSkipped
+        failed: failedInsertCount,
+        processed: processedCount,
+        ...(failedInsertCount > 0 ? { error: lastInsertError } : {}),
+        ...(allDone
           ? { status: 'completed', finished_at: new Date().toISOString() }
           : {}),
       })
@@ -1253,7 +1285,7 @@ async function startBulkExpiredMessages({ memberIds = [] } = {}) {
       .select('*')
       .single();
 
-    if (allSkipped) {
+    if (allDone) {
       return { success: true, statusCode: 202, status: mapJobRowToStatus(updatedJob || job) };
     }
   }
